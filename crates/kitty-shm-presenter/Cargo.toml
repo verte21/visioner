@@ -1,0 +1,11 @@
+[package]
+name = "kitty-shm-presenter"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+base64 = { workspace = true }
+crossterm = { workspace = true }
+flate2 = { workspace = true }
+libc = { workspace = true }

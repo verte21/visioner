@@ -1,0 +1,70 @@
+[workspace]
+resolver = "3"
+exclude = ["vendor/rune"]
+members = [
+    "crates/c4-model",
+    "crates/c4-dsl",
+    "crates/c4-layout",
+    "crates/c4-portal-choreography",
+    "crates/c4-rune-view",
+    "crates/kitty-shm-presenter",
+    "crates/rex-stage-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+c4-model = { path = "crates/c4-model" }
+c4-dsl = { path = "crates/c4-dsl" }
+c4-layout = { path = "crates/c4-layout" }
+c4-portal-choreography = { path = "crates/c4-portal-choreography" }
+c4-rune-view = { path = "crates/c4-rune-view" }
+kitty-shm-presenter = { path = "crates/kitty-shm-presenter" }
+
+rune = { path = "vendor/rune/crates/rune", default-features = false, features = ["cpu-boot", "embedded-fonts", "json", "metal-backend", "png", "svg", "wayland-csd-frame", "wayland-csd-title", "wgpu-metal-fallback"] }
+rune-core = { path = "vendor/rune/crates/rune-core", default-features = false, features = ["json"] }
+rune-render = { path = "vendor/rune/crates/rune-render", default-features = false }
+rune-motion = { path = "vendor/rune/crates/rune-motion" }
+rune-taffy = { path = "vendor/rune/crates/rune-taffy" }
+rune-text = { path = "vendor/rune/crates/rune-text", default-features = false, features = ["embedded-fonts"] }
+rune-highlights = { path = "vendor/rune/crates/rune-highlights" }
+rune-mermaid = { path = "vendor/rune/crates/rune-mermaid" }
+
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
+flate2 = "1"
+libc = "0.2"
+notify = "8"
+png = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+skrifa = { version = "0.44", default-features = false, features = ["std"] }
+taffy = { version = "0.15", default-features = false }
+thiserror = "2"
+
+[patch.crates-io]
+wgpu = { path = "vendor/rune/vendor/wgpu" }
+wgpu-hal = { path = "vendor/rune/vendor/wgpu-hal" }
+naga = { path = "vendor/rune/vendor/naga" }
+winit = { path = "vendor/rune/vendor/winit" }
+sctk-adwaita = { path = "vendor/rune/vendor/sctk-adwaita" }
+parley_engine = { path = "vendor/rune/vendor/parley_engine" }
+
+[profile.dev]
+debug = "line-tables-only"
+codegen-units = 16
+
+[profile.dev.package."*"]
+debug = false
+codegen-units = 8
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 4
+strip = "symbols"

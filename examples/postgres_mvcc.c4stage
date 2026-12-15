@@ -1,0 +1,64 @@
+workspace "PostgreSQL MVCC Snapshot Isolation" {
+  actor tx_a "Transaction A (xid=100)" "Reader holding REPEATABLE READ snapshot"
+  actor tx_b "Transaction B (xid=101)" "Concurrent writer updating account balance"
+
+  concept snapshot "Snapshot (xmin=100, xmax=101)" "Immutable visibility boundary taken at BEGIN" [tech: "SnapshotData", accent: indigo]
+  buffer heap_page "Heap Page #42" "Stores multiple physical tuple versions side-by-side" [tech: "8 KiB Shared Buffer", accent: amber]
+  state tuple_v1 "Tuple v1 (balance=500)" "xmin=90, xmax=101 (superseded)" [tech: "ctid (42,1)", accent: cyan]
+  state tuple_v2 "Tuple v2 (balance=300)" "xmin=101, xmax=0 (live head)" [tech: "ctid (42,2)", accent: emerald]
+  concept vacuum "Autovacuum Worker" "Reclaims dead tuples once oldest xmin passes xmax" [tech: "Dead Tuple GC", accent: violet]
+
+  tx_a -> snapshot "Acquire Snapshot"
+  snapshot -> heap_page "Visibility Check"
+  tx_b -> heap_page "UPDATE balance = 300"
+  heap_page -> tuple_v1 "Mark xmax = 101"
+  heap_page -> tuple_v2 "Append new version"
+  vacuum -> tuple_v1 "Reclaim dead tuple"
+
+  flow mvcc_walkthrough "MVCC Concurrent Read & Write" {
+    step "1. Tx A Begins & Captures Snapshot" {
+      explain "Readers never block writers: Tx A records an immutable snapshot (xmin=100, xmax=101) so it only sees transactions committed before xid=101."
+      inspect "Tx A Snapshot" {
+        tx_id: "100"
+        visible_cutoff: "xid < 101"
+        locks_held: "AccessShare (no row lock)"
+      }
+      send tx_a -> snapshot "BEGIN REPEATABLE READ"
+      mutate snapshot [badge: "cutoff < 101", accent: indigo]
+    }
+    step "2. Tx B Updates Row Without Overwriting In-Place" {
+      explain "Instead of mutating Tuple v1 in place, Postgres stamps xmax=101 on v1 and appends Tuple v2 (xmin=101) into Heap Page #42."
+      inspect "Heap Page #42 Tuples" {
+        tuple_v1: "balance=500 (xmin=90, xmax=0 -> 101)"
+        tuple_v2: "balance=300 (xmin=101, xmax=0)"
+      }
+      send tx_b -> heap_page "UPDATE balance=300"
+      parallel {
+        send heap_page -> tuple_v1 "set xmax=101"
+        send heap_page -> tuple_v2 "insert xmin=101"
+      }
+      mutate tuple_v1 [badge: "xmax=101", accent: amber]
+      mutate tuple_v2 [badge: "COMMITTED 101", accent: emerald]
+    }
+    step "3. Tx A Reads Consistently Using Visibility Rules" {
+      explain "Even after Tx B commits, Tx A skips Tuple v2 (xmin=101 >= xmax_cutoff) and still reads Tuple v1 (balance=500) with zero locks."
+      inspect "Visibility Evaluation" {
+        check_v2: "xmin 101 >= 101 -> INVISIBLE"
+        check_v1: "xmin 90 < 101 & xmax 101 >= 101 -> VISIBLE"
+        result_for_tx_a: "balance = 500"
+      }
+      send snapshot -> heap_page "SELECT balance"
+      mutate tx_a [badge: "READS 500", accent: cyan]
+    }
+    step "4. Tx A Commits -> Autovacuum Reclaims Dead Tuple v1" {
+      explain "Once no active snapshot has xmin <= 101, Tuple v1 becomes globally dead and Autovacuum marks its slot reusable."
+      inspect "Horizon & GC" {
+        oldest_active_xmin: "100 -> 102"
+        tuple_v1_state: "LIVE -> DEAD -> RECLAIMED"
+      }
+      send vacuum -> tuple_v1 "FREE slot (42,1)"
+      mutate tuple_v1 [badge: "RECLAIMED", accent: rose]
+      mutate vacuum [badge: "1 DEAD FREED", accent: violet]
+    }
+  }
+}

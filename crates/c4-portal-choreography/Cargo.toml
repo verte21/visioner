@@ -1,0 +1,11 @@
+[package]
+name = "c4-portal-choreography"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+c4-layout = { workspace = true }
+c4-model = { workspace = true }
+rune-motion = { workspace = true }
+serde = { workspace = true }

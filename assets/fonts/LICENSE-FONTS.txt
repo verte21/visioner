@@ -1,0 +1,3 @@
+Embedded Fonts Attribution:
+- Roboto (Roboto-Regular.ttf, Roboto-Bold.ttf): Licensed under the Apache License, Version 2.0.
+- Fira Code (FiraCode-Regular.ttf): Licensed under the SIL Open Font License, Version 1.1.

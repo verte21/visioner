@@ -1,0 +1,13 @@
+[package]
+name = "c4-rune-view"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+c4-layout = { workspace = true }
+c4-model = { workspace = true }
+c4-portal-choreography = { workspace = true }
+rune = { workspace = true }
+rune-highlights = { workspace = true }
+rune-mermaid = { workspace = true }
