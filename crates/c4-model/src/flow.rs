@@ -40,6 +40,8 @@ pub enum FlowOperation {
 pub struct FlowStep {
     pub title: String,
     pub explain: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
     pub inspect_groups: Vec<InspectGroup>,
     pub operations: Vec<FlowOperation>,
 }
@@ -49,6 +51,7 @@ impl FlowStep {
         Self {
             title: title.into(),
             explain: None,
+            notes: None,
             inspect_groups: Vec::new(),
             operations: Vec::new(),
         }

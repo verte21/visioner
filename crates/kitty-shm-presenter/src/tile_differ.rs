@@ -2,12 +2,12 @@ use std::collections::BTreeMap;
 
 use crate::protocol::TerminalGeometry;
 use crate::shm_transport::{
-    TransportMode, encode_delete_placement, encode_placement, encode_zlib_kitty_upload,
+    TransportMode, encode_delete_image, encode_delete_placement, encode_full_viewport_placement,
+    encode_placement, encode_sync_end, encode_sync_start, encode_zlib_kitty_upload_with_scratch,
     write_posix_shm_and_encode_upload,
 };
 
 pub const TILE_SIZE: u32 = 64;
-const TILE_ID_BASE: u32 = 10_000;
 const FULL_FRAME_PING_ID: u32 = 9_001;
 const FULL_FRAME_PONG_ID: u32 = 9_002;
 const HUD_ID_BASE: u32 = 50_000;
@@ -38,10 +38,10 @@ pub struct AdaptiveKittyPresenter {
     geometry: TerminalGeometry,
     width: u32,
     height: u32,
-    tile_hashes: Vec<u64>,
-    active_tile_ids: Vec<u32>,
-    full_frame_toggle: bool,
-    has_full_frame: bool,
+    last_frame_hash: Option<u64>,
+    active_image_id: Option<u32>,
+    zlib_scratch: Vec<u8>,
+    b64_scratch: String,
     shm_seq: u64,
     hud_layers: BTreeMap<String, HudLayerState>,
     next_hud_id: u32,
@@ -54,10 +54,10 @@ impl AdaptiveKittyPresenter {
             geometry,
             width: 0,
             height: 0,
-            tile_hashes: Vec::new(),
-            active_tile_ids: Vec::new(),
-            full_frame_toggle: false,
-            has_full_frame: false,
+            last_frame_hash: None,
+            active_image_id: None,
+            zlib_scratch: Vec::with_capacity(256 * 1024),
+            b64_scratch: String::with_capacity(384 * 1024),
             shm_seq: 1,
             hud_layers: BTreeMap::new(),
             next_hud_id: HUD_ID_BASE,
@@ -66,9 +66,10 @@ impl AdaptiveKittyPresenter {
 
     pub fn set_geometry(&mut self, geometry: TerminalGeometry) {
         self.geometry = geometry;
-        self.tile_hashes.clear();
-        self.active_tile_ids.clear();
-        self.has_full_frame = false;
+        self.width = 0;
+        self.height = 0;
+        self.last_frame_hash = None;
+        self.active_image_id = None;
     }
 
     pub fn present_canvas(
@@ -79,33 +80,7 @@ impl AdaptiveKittyPresenter {
         out: &mut Vec<u8>,
     ) -> FramePresentStats {
         let start_len = out.len();
-        let tiles_x = width.div_ceil(TILE_SIZE) as usize;
-        let tiles_y = height.div_ceil(TILE_SIZE) as usize;
-        let total_tiles = tiles_x * tiles_y;
-
-        if self.width != width || self.height != height || self.tile_hashes.len() != total_tiles {
-            self.width = width;
-            self.height = height;
-            self.tile_hashes = vec![0; total_tiles];
-            self.active_tile_ids.clear();
-            self.has_full_frame = false;
-        }
-
-        let mut dirty_indices = Vec::new();
-        let mut next_hashes = vec![0u64; total_tiles];
-
-        for ty in 0..tiles_y {
-            for tx in 0..tiles_x {
-                let idx = ty * tiles_x + tx;
-                let h = hash_tile(rgba, width, height, tx as u32 * TILE_SIZE, ty as u32 * TILE_SIZE);
-                next_hashes[idx] = h;
-                if !self.has_full_frame || h != self.tile_hashes[idx] {
-                    dirty_indices.push((idx, tx as u32, ty as u32));
-                }
-            }
-        }
-
-        if dirty_indices.is_empty() {
+        if width == 0 || height == 0 || rgba.is_empty() {
             return FramePresentStats {
                 strategy: CanvasFrameStrategy::Unchanged,
                 z1_bytes: 0,
@@ -113,61 +88,48 @@ impl AdaptiveKittyPresenter {
             };
         }
 
-        let tile_threshold = (total_tiles * 15 / 100).max(8);
-        let strategy = if !self.has_full_frame || dirty_indices.len() > tile_threshold {
-            for &tile_id in &self.active_tile_ids {
-                encode_delete_placement(out, tile_id, 1);
-            }
-            self.active_tile_ids.clear();
-
-            self.full_frame_toggle = !self.full_frame_toggle;
-            let active_id = if self.full_frame_toggle {
-                FULL_FRAME_PING_ID
-            } else {
-                FULL_FRAME_PONG_ID
+        let frame_hash = fast_hash64(rgba);
+        if self.width == width
+            && self.height == height
+            && self.active_image_id.is_some()
+            && self.last_frame_hash == Some(frame_hash)
+        {
+            return FramePresentStats {
+                strategy: CanvasFrameStrategy::Unchanged,
+                z1_bytes: 0,
+                z2_bytes: 0,
             };
-            let stale_id = if self.full_frame_toggle {
-                FULL_FRAME_PONG_ID
-            } else {
-                FULL_FRAME_PING_ID
-            };
-            self.upload_buffer(out, active_id, width, height, rgba);
-            encode_placement(out, active_id, 1, 1, 1, 0, 0, 1);
-            if self.has_full_frame {
-                encode_delete_placement(out, stale_id, 1);
-            }
-            self.has_full_frame = true;
-            self.tile_hashes = next_hashes;
+        }
 
-            CanvasFrameStrategy::FullFrameCoalesced {
-                dirty_tiles: dirty_indices.len(),
-                total_tiles,
-            }
-        } else {
-            let mut tile_buf = Vec::with_capacity((TILE_SIZE * TILE_SIZE * 4) as usize);
-            for &(idx, tx, ty) in &dirty_indices {
-                let px_x = tx * TILE_SIZE;
-                let px_y = ty * TILE_SIZE;
-                let tw = TILE_SIZE.min(width - px_x);
-                let th = TILE_SIZE.min(height - px_y);
-                extract_tile(rgba, width, px_x, px_y, tw, th, &mut tile_buf);
+        self.width = width;
+        self.height = height;
+        self.last_frame_hash = Some(frame_hash);
 
-                let img_id = TILE_ID_BASE + idx as u32;
-                self.upload_buffer(out, img_id, tw, th, &tile_buf);
-                let (row, col, sub_x, sub_y) = self.geometry.px_to_cell_and_offset(px_x, px_y);
-                encode_placement(out, img_id, 1, row, col, sub_x, sub_y, 1);
-                if !self.active_tile_ids.contains(&img_id) {
-                    self.active_tile_ids.push(img_id);
-                }
-                self.tile_hashes[idx] = next_hashes[idx];
-            }
-            CanvasFrameStrategy::DirtyTiles {
-                count: dirty_indices.len(),
-            }
+        let cols = self.geometry.cols.max(1);
+        let rows = self.geometry.rows.max(1);
+        let next_id = match self.active_image_id {
+            Some(FULL_FRAME_PING_ID) => FULL_FRAME_PONG_ID,
+            _ => FULL_FRAME_PING_ID,
         };
+        let prev_id = self.active_image_id;
+
+        encode_sync_start(out);
+        self.upload_buffer(out, next_id, width, height, rgba);
+        encode_full_viewport_placement(out, next_id, 1, width, height, cols, rows);
+        if let Some(old_id) = prev_id {
+            if old_id != next_id {
+                encode_delete_image(out, old_id);
+            }
+        }
+        encode_sync_end(out);
+
+        self.active_image_id = Some(next_id);
 
         FramePresentStats {
-            strategy,
+            strategy: CanvasFrameStrategy::FullFrameCoalesced {
+                dirty_tiles: 1,
+                total_tiles: 1,
+            },
             z1_bytes: out.len() - start_len,
             z2_bytes: 0,
         }
@@ -241,44 +203,50 @@ impl AdaptiveKittyPresenter {
                 return;
             }
         }
-        encode_zlib_kitty_upload(out, image_id, width, height, rgba);
+        encode_zlib_kitty_upload_with_scratch(
+            out,
+            image_id,
+            width,
+            height,
+            rgba,
+            &mut self.zlib_scratch,
+            &mut self.b64_scratch,
+        );
     }
 }
 
-fn extract_tile(
-    rgba: &[u8],
-    frame_w: u32,
-    px_x: u32,
-    px_y: u32,
-    tw: u32,
-    th: u32,
-    dst: &mut Vec<u8>,
-) {
-    dst.clear();
-    let stride = frame_w as usize * 4;
-    let row_bytes = tw as usize * 4;
-    for y in 0..th as usize {
-        let start = (px_y as usize + y) * stride + px_x as usize * 4;
-        if start + row_bytes <= rgba.len() {
-            dst.extend_from_slice(&rgba[start..start + row_bytes]);
-        }
-    }
-}
-
-fn hash_tile(rgba: &[u8], frame_w: u32, frame_h: u32, px_x: u32, px_y: u32) -> u64 {
-    let tw = TILE_SIZE.min(frame_w.saturating_sub(px_x)) as usize;
-    let th = TILE_SIZE.min(frame_h.saturating_sub(px_y)) as usize;
-    let stride = frame_w as usize * 4;
-    let row_bytes = tw * 4;
-    let mut hash = 0xcbf29ce484222325u64;
-    for y in 0..th {
-        let start = (px_y as usize + y) * stride + px_x as usize * 4;
-        if start + row_bytes <= rgba.len() {
-            for &b in &rgba[start..start + row_bytes] {
-                hash ^= b as u64;
-                hash = hash.wrapping_mul(0x100000001b3);
+impl Drop for AdaptiveKittyPresenter {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if self.transport == TransportMode::PosixShm && self.shm_seq > 1 {
+            use std::ffi::CString;
+            let pid = std::process::id();
+            let start = self.shm_seq.saturating_sub(3).max(1);
+            for seq in start..=self.shm_seq {
+                if let Ok(c_name) = CString::new(format!("/visioner-{pid}-{seq}")) {
+                    unsafe {
+                        libc::shm_unlink(c_name.as_ptr());
+                    }
+                }
             }
         }
+    }
+}
+
+fn fast_hash64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64 ^ (bytes.len() as u64);
+    let chunks = bytes.chunks_exact(8);
+    let rem = chunks.remainder();
+    for chunk in chunks {
+        let word = u64::from_ne_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        hash ^= word;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    for &b in rem {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
     }
     hash
 }

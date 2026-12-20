@@ -237,6 +237,115 @@ impl SourceLocation {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspacePurpose {
+    #[default]
+    Architect,
+    Learn,
+    Build,
+}
+
+impl WorkspacePurpose {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "c4" | "architect" | "architecture" | "client" | "solution" => Some(Self::Architect),
+            "learn" | "learning" | "study" | "explain" => Some(Self::Learn),
+            "build" | "code" | "spec" | "implement" => Some(Self::Build),
+            _ => None,
+        }
+    }
+
+    pub fn slug(&self) -> &'static str {
+        match self {
+            Self::Architect => "c4",
+            Self::Learn => "learn",
+            Self::Build => "build",
+        }
+    }
+
+    pub fn badge_label(&self) -> &'static str {
+        match self {
+            Self::Architect => "C4",
+            Self::Learn => "Learn",
+            Self::Build => "Build",
+        }
+    }
+
+    pub fn display_title(&self) -> &'static str {
+        match self {
+            Self::Architect => "C4 Architect",
+            Self::Learn => "Deep Learn",
+            Self::Build => "Code Build",
+        }
+    }
+
+    pub fn accent(&self) -> AccentTone {
+        match self {
+            Self::Architect => AccentTone::Blue,
+            Self::Learn => AccentTone::Cyan,
+            Self::Build => AccentTone::Emerald,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Architect => Self::Learn,
+            Self::Learn => Self::Build,
+            Self::Build => Self::Architect,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntityLifecycleStatus {
+    #[default]
+    Existing,
+    Proposed,
+    Implemented,
+    Risk,
+}
+
+impl EntityLifecycleStatus {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "existing" | "live" | "current" => Some(Self::Existing),
+            "proposed" | "new" | "planned" | "draft" => Some(Self::Proposed),
+            "implemented" | "built" | "done" => Some(Self::Implemented),
+            "risk" | "deprecated" | "bottleneck" => Some(Self::Risk),
+            _ => None,
+        }
+    }
+
+    pub fn slug(&self) -> &'static str {
+        match self {
+            Self::Existing => "existing",
+            Self::Proposed => "proposed",
+            Self::Implemented => "implemented",
+            Self::Risk => "risk",
+        }
+    }
+
+    pub fn badge_label(&self) -> Option<&'static str> {
+        match self {
+            Self::Existing => None,
+            Self::Proposed => Some("Proposed"),
+            Self::Implemented => Some("Built"),
+            Self::Risk => Some("Risk"),
+        }
+    }
+
+    pub fn accent(&self) -> AccentTone {
+        match self {
+            Self::Existing => AccentTone::Blue,
+            Self::Proposed => AccentTone::Emerald,
+            Self::Implemented => AccentTone::Cyan,
+            Self::Risk => AccentTone::Rose,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct C4Entity {
     pub path: EntityPath,
@@ -250,6 +359,10 @@ pub struct C4Entity {
     pub source: Option<SourceLocation>,
     pub initial_badge: Option<String>,
     pub accent: Option<AccentTone>,
+    #[serde(default)]
+    pub status: EntityLifecycleStatus,
+    #[serde(default)]
+    pub notes: Option<String>,
 }
 
 impl C4Entity {
@@ -266,6 +379,8 @@ impl C4Entity {
             source: None,
             initial_badge: None,
             accent: None,
+            status: EntityLifecycleStatus::Existing,
+            notes: None,
         }
     }
 }

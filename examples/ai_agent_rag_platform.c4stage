@@ -1,0 +1,124 @@
+workspace "AI Coding Agent, Hybrid RAG & Sandbox Platform (C1-C3)" {
+  actor developer "Developer" "Prompts coding tasks, reviews plans, and approves diffs in IDE/CLI"
+  external llm_api "Frontier LLM API" "Streams reasoning, structured tool calls, and code edits" [accent: violet]
+  external github_ci "GitHub & CI Webhooks" "Pushes repository commits, PR diffs, and build logs" [accent: amber]
+
+  system orchestrator "Agent Orchestrator Platform" {
+    description "Coordinates ReAct tool loops, hybrid code retrieval, context compaction, and isolated execution"
+
+    container gateway "Session Gateway" "Manages SSE/WebSocket turns, auth, and streaming token budgets" [kind: service, tech: "Rust / Axum SSE", accent: cyan]
+    container planner "Planner & ReAct Loop" "Drives plan/execute state machine, context compaction, and safety checks" [kind: service, tech: "Rust / Async State Machine", accent: blue] {
+      component compactor "Context Compactor" "Summarizes older turns to stay under token budget without losing facts" [tech: "Sliding Summary", accent: indigo]
+      component router "Step & Tool Router" "Dispatches read/edit/shell tool calls and tracks parallel subagents" [tech: "Structured Tool Dispatch", accent: blue]
+      component guardrail "Policy & Diff Guardrail" "Enforces workspace boundaries and blocks destructive commands" [tech: "Allowlist + AST Policy", accent: rose]
+    }
+
+    container rag "Hybrid RAG Retriever" "Combines lexical BM25 and dense code embeddings with RRF fusion" [kind: service, tech: "Rust / Tree-Sitter", accent: emerald] {
+      component lexical_dense "BM25 + Dense Embedder" "Queries exact symbol identifiers and semantic vector chunks in parallel" [tech: "Tantivy + Vector Search", accent: cyan]
+      component rrf_ranker "Reciprocal Rank Fusion" "Merges lexical and vector rankings into top-K code snippets" [tech: "RRF (k=60)", accent: emerald]
+      component ast_hydrator "AST Chunk Hydrator" "Expands matched lines to full function/struct scopes via tree-sitter" [tech: "Tree-Sitter AST", accent: amber]
+    }
+
+    container sandbox "Sandboxed Tool Runner" "Executes builds, grep, and patches inside isolated OS containers" [kind: worker, tech: "Seatbelt / Firecracker", accent: rose]
+    container index_db "Vector & Symbol Store" "Stores AST embeddings, symbol graph, and inverted BM25 index" [kind: database, tech: "Qdrant + SQLite FTS5", accent: amber]
+  }
+
+  developer -> orchestrator.gateway "Prompt & approval" [protocol: "SSE"]
+  github_ci -> orchestrator.index_db "Incremental re-index" [protocol: "Webhook"]
+  orchestrator.gateway -> orchestrator.planner.compactor "User turn"
+  orchestrator.planner.compactor -> orchestrator.planner.router "Compacted context"
+  orchestrator.planner.router -> orchestrator.rag.lexical_dense "Retrieve code context" [protocol: "gRPC"]
+  orchestrator.rag.lexical_dense -> orchestrator.index_db "BM25 + ANN query" [protocol: "gRPC"]
+  orchestrator.rag.lexical_dense -> orchestrator.rag.rrf_ranker "Candidate lists"
+  orchestrator.rag.rrf_ranker -> orchestrator.rag.ast_hydrator "Top-K spans"
+  orchestrator.rag.ast_hydrator -> orchestrator.planner.router "Hydrated AST context"
+  orchestrator.planner.router -> llm_api "Prompt + tool schemas" [protocol: "HTTPS SSE"]
+  llm_api -> orchestrator.planner.guardrail "ToolCall JSON" [protocol: "SSE"]
+  orchestrator.planner.guardrail -> orchestrator.sandbox "Approved tool exec" [protocol: "gRPC"]
+  orchestrator.sandbox -> orchestrator.planner.router "Stdout / diff result" [protocol: "gRPC"]
+  orchestrator.planner.router -> orchestrator.gateway "Streamed reply"
+
+  flow grounded_turn "1. Grounded Tool-Use Turn (C1 Context)" {
+    step "1. Developer Submits Task to Agent Orchestrator" {
+      explain "Developer sends a refactor or debugging prompt. Agent Orchestrator keeps workspace files grounded via retrieval instead of relying on stale model memory."
+      inspect "Turn Intake" {
+        prompt: "Fix race condition in outbox relay"
+        context_budget: "200k tokens (18% used)"
+      }
+      level root
+      focus developer, orchestrator
+      send developer -> orchestrator "Prompt: Fix outbox relay race"
+      mutate orchestrator [badge: "RETRIEVING", accent: cyan]
+    }
+
+    step "2. Orchestrator Calls Frontier LLM With Grounded AST Context" {
+      explain "After fetching exact function scopes from Hybrid RAG, Orchestrator streams the grounded prompt and tool schemas to Frontier LLM API, which returns a structured tool call."
+      inspect "Model Inference" {
+        retrieved_chunks: "6 tree-sitter functions (2.4k tokens)"
+        llm_output: "ToolCall: edit_file(outbox_relay.rs)"
+      }
+      level root
+      focus orchestrator, llm_api
+      send orchestrator -> llm_api "Grounded prompt + tool schemas"
+      send llm_api -> orchestrator "Stream ToolCall: edit_file + build"
+      mutate llm_api [badge: "TOOL CALL", accent: violet]
+    }
+
+    step "3. Verified Patch Streams Back to Developer" {
+      explain "Orchestrator runs the approved edit and compiler check inside the isolated Sandbox, confirms zero errors, and streams the concise summary back to Developer."
+      inspect "Turn Completion" {
+        sandbox_check: "cargo check -> 0 errors"
+        policy_audit: "Workspace boundary OK"
+      }
+      level root
+      focus orchestrator, developer
+      mutate orchestrator [badge: "VERIFIED", accent: emerald]
+      send orchestrator -> developer "Streamed diff + verification"
+    }
+  }
+
+  flow hybrid_rag_detail "2. Hybrid BM25 + Vector RAG & Sandbox (C2)" {
+    step "1. Planner Dispatches Parallel Retrieval Query" {
+      explain "Inside Agent Orchestrator (C2), Session Gateway hands the turn to Planner & ReAct Loop, which asks Hybrid RAG Retriever for both exact symbol matches and semantic neighbors."
+      inspect "Hybrid Query" {
+        lexical_terms: "FOR UPDATE SKIP LOCKED, outbox_relay"
+        dense_query: "prevent duplicate outbox event publish"
+      }
+      drill_into orchestrator
+      focus developer, orchestrator.gateway, orchestrator.planner, orchestrator.rag
+      send developer -> orchestrator.gateway "Prompt turn"
+      send orchestrator.gateway -> orchestrator.planner "Session turn + budget"
+      send orchestrator.planner -> orchestrator.rag "Hybrid query (BM25 + Dense)"
+    }
+
+    step "2. RAG Fuses Rankings & Hydrates Full AST Functions" {
+      explain "Hybrid RAG queries Qdrant + FTS5 in Vector & Symbol Store, merges both rankings with Reciprocal Rank Fusion (RRF), and returns complete AST function bodies to Planner."
+      inspect "RRF Fusion" {
+        bm25_top1: "outbox_relay.rs:27 (exact match)"
+        vector_top1: "saga_coord.rs:44 (semantic match)"
+        fusion_output: "6 complete AST chunks"
+      }
+      drill_into orchestrator
+      focus orchestrator.rag, orchestrator.index_db, orchestrator.planner
+      send orchestrator.rag -> orchestrator.index_db "Parallel BM25 + ANN search"
+      mutate orchestrator.index_db [badge: "TOP-K FUSED", accent: amber]
+      send orchestrator.rag -> orchestrator.planner "Return hydrated AST snippets"
+    }
+
+    step "3. LLM Tool Call Executes Inside Isolated Sandbox" {
+      explain "Planner sends grounded context to Frontier LLM API, checks the returned ToolCall against safety policies, and runs the build check in Sandboxed Tool Runner."
+      inspect "Isolated Execution" {
+        sandbox: "Read/write limited to repo workspace"
+        network: "Disabled during build check"
+        result: "Exit 0 -> ready to reply"
+      }
+      drill_into orchestrator
+      focus orchestrator.planner, llm_api, orchestrator.sandbox
+      send orchestrator.planner -> llm_api "Prompt + AST context"
+      send llm_api -> orchestrator.planner "ToolCall: edit + cargo check"
+      send orchestrator.planner -> orchestrator.sandbox "Run approved patch & check"
+      mutate orchestrator.sandbox [badge: "EXIT 0", accent: emerald]
+      send orchestrator.sandbox -> orchestrator.planner "Build OK + diff"
+    }
+  }
+}

@@ -1,33 +1,49 @@
 workspace "Checkout Platform" {
   actor customer "Customer" "Mobile & Web buyer"
   external stripe "Stripe API" "Card acquiring & 3DS"
+  external webhook_sink "Merchant Webhook & Email" "Receives signed charge.succeeded webhooks and buyer receipts" [accent: cyan]
 
   system payments "Payments Platform" {
     description "Core checkout, risk scoring, and double-entry ledger"
 
-    container api "Checkout API" [kind: service, tech: "Rust / Axum", source: "examples/sample_src/checkout_api.rs:4..18"] {
-      component auth_mw "Auth & Idempotency" [tech: "JWT + Redis Key", source: "examples/sample_src/checkout_api.rs:4..12"]
-      component orchestrator "Charge Orchestrator" [tech: "Saga Coordinator", source: "examples/sample_src/checkout_api.rs:14..26"]
+    container api "Checkout API" "Validates JWTs, locks idempotency keys, and orchestrates charges" [kind: service, tech: "Node.js / Fastify", source: "examples/sample_src/checkout_service.js:3..16"] {
+      component auth_mw "Auth & Idempotency" [tech: "JWT + Redis NX", source: "examples/sample_src/checkout_service.js:3..6"]
+      component orchestrator "Charge Orchestrator" [tech: "handleCardCharge()", source: "examples/sample_src/checkout_service.js:7..16"]
     }
 
-    container risk "Fraud Engine" [kind: service, tech: "Rust / ONNX", source: "examples/sample_src/risk_scorer.rs:1..20"]
-    container ledger_db "Ledger DB" [kind: database, tech: "PostgreSQL 17"]
+    container idempotency_cache "Idempotency Cache" "Locks 24h Idempotency-Key entries to prevent duplicate charges" [kind: cache, tech: "Redis 7 Cluster", accent: amber]
+    container risk "Fraud Engine" "Scores transaction velocity and ONNX risk trees in < 8ms" [kind: service, tech: "Rust / ONNX", source: "examples/sample_src/risk_scorer.rs:1..13"]
+    container ledger_db "Ledger DB" "Stores balanced double-entry journals and transactional outbox rows" [kind: database, tech: "PostgreSQL 17"]
+    container outbox_worker "Webhook & Outbox Worker" "Polls committed ledger outbox rows and dispatches signed webhooks" [kind: worker, tech: "Node.js Worker", source: "examples/sample_src/checkout_service.js:18..48", accent: violet] {
+      component outbox_poller "Outbox Poller" "Claims unpublished rows via FOR UPDATE SKIP LOCKED" [tech: "claimUnpublishedOutboxBatch()", source: "examples/sample_src/checkout_service.js:18..27", accent: emerald]
+      component hmac_signer "HMAC Webhook Dispatcher" "Signs JSON payload and POSTs X-Checkout-Signature header" [tech: "Node.js node:crypto", source: "examples/sample_src/checkout_service.js:29..48", accent: cyan] {
+        concept build_input "buildSigningInput(ts, json)" "Concatenates unix timestamp and serialized event JSON" [tech: "Node.js Function", source: "examples/sample_src/checkout_service.js:29..31", accent: indigo]
+        concept compute_hmac "signHmacSha256(input, secret)" "Computes hex HMAC-SHA256 digest via node:crypto" [tech: "crypto.createHmac", source: "examples/sample_src/checkout_service.js:33..35", accent: cyan]
+        concept post_webhook "postSignedWebhook(row, secret)" "POSTs signed webhook payload and checks 2xx status" [tech: "Node.js fetch()", source: "examples/sample_src/checkout_service.js:37..48", accent: emerald]
+      }
+    }
   }
 
   extend payments.risk {
     @todo("Add shadow model evaluation queue")
-    component velocity "Velocity Rules" [tech: "Sliding Window", source: "examples/sample_src/risk_scorer.rs:1..10"]
-    component ml_scorer "ONNX Risk Scorer" [tech: "Gradient Boosted Trees", source: "examples/sample_src/risk_scorer.rs:12..24"]
+    component velocity "Velocity Rules" [tech: "Sliding Window", source: "examples/sample_src/risk_scorer.rs:1..8"]
+    component ml_scorer "ONNX Risk Scorer" [tech: "Gradient Boosted Trees", source: "examples/sample_src/risk_scorer.rs:10..13"]
   }
 
   customer -> payments.api.auth_mw "POST /v1/charges" [protocol: "HTTPS"]
+  payments.api.auth_mw -> payments.idempotency_cache "Lock Idempotency-Key" [protocol: "RESP3"]
   payments.api.auth_mw -> payments.api.orchestrator "ValidatedChargeCmd"
   payments.api.orchestrator -> payments.risk.velocity "ScoreRiskReq" [protocol: "gRPC"]
   payments.risk.velocity -> payments.risk.ml_scorer "FeatureVector"
   payments.api.orchestrator -> payments.ledger_db "Append journal entries" [protocol: "SQL Tx"]
   payments.api.orchestrator -> stripe "Capture PaymentIntent" [protocol: "HTTPS"]
+  payments.ledger_db -> payments.outbox_worker.outbox_poller "Poll outbox rows" [protocol: "SQL"]
+  payments.outbox_worker.outbox_poller -> payments.outbox_worker.hmac_signer.build_input "ChargeSucceeded row"
+  payments.outbox_worker.hmac_signer.build_input -> payments.outbox_worker.hmac_signer.compute_hmac "ts.rawJson"
+  payments.outbox_worker.hmac_signer.compute_hmac -> payments.outbox_worker.hmac_signer.post_webhook "v1=hmac_sha256"
+  payments.outbox_worker.hmac_signer.post_webhook -> webhook_sink "POST charge.succeeded" [protocol: "HTTPS"]
 
-  flow card_charge "Card Charge (C1 -> C2 -> C3 Portal Walkthrough)" {
+  flow card_charge "Card Charge (C1 -> C2 -> C3 -> C4 Code Walkthrough)" {
     step "1. Customer Initiates Checkout (C1 Context)" {
       explain "At C1 Context, deep component edges automatically roll up into clean system-level arrows."
       inspect "HTTP Request" {
@@ -60,18 +76,53 @@ workspace "Checkout Platform" {
       send payments.risk.velocity -> payments.risk.ml_scorer "FeatureVector"
       mutate payments.risk.ml_scorer [badge: "0.04 ALLOW", accent: emerald]
     }
-    step "4. Ascend & Settle Double-Entry Ledger (C3 -> C2 -> C1)" {
-      explain "After risk approval, Checkout API commits double-entry journal rows before capturing funds at Stripe."
-      inspect "Settlement" {
+    step "4. Ascend & Commit Double-Entry Ledger (C3 -> C2)" {
+      explain "After risk approval, Checkout API commits balanced double-entry journal rows into Ledger DB inside Payments."
+      inspect "Ledger Transaction" {
         ledger_journal: "#8841 COMMITTED"
-        stripe_intent: "pi_3Qx -> CAPTURED"
+        isolation: "SERIALIZABLE"
       }
       ascend_to payments
       send payments.api -> payments.ledger_db "COMMIT journal #8841"
       mutate payments.ledger_db [badge: "TX #8841", accent: emerald]
+    }
+    step "5. Capture PaymentIntent at Stripe (C2 -> C1)" {
+      explain "Ascending back to C1 Context, Payments captures the authorized PaymentIntent at Stripe Acquiring."
+      inspect "Acquiring Capture" {
+        stripe_intent: "pi_3Qx -> CAPTURED"
+        settled_amount: "$120.00 USD"
+      }
       ascend_to root
-      send payments -> stripe "Capture PaymentIntent"
+      send payments -> stripe "Capture PaymentIntent ($120)"
       mutate stripe [badge: "CAPTURED", accent: cyan]
+    }
+    step "6. Outbox Worker Dispatches Signed Webhook (C2)" {
+      explain "Instead of dual-writing HTTP webhooks inside the checkout request, Outbox Worker polls committed Ledger DB events and delivers an HMAC-signed charge.succeeded webhook."
+      inspect "Webhook Delivery" {
+        event: "charge.succeeded (tx #8841)"
+        signature: "t=173448,v1=hmac_sha256"
+        status: "200 OK (delivered in 34ms)"
+      }
+      drill_into payments
+      focus payments.ledger_db, payments.outbox_worker, webhook_sink
+      send payments.ledger_db -> payments.outbox_worker "Outbox row #8841"
+      send payments.outbox_worker -> webhook_sink "POST signed charge.succeeded"
+      mutate payments.outbox_worker [badge: "RELAYED #8841", accent: violet]
+      mutate webhook_sink [badge: "200 OK", accent: emerald]
+    }
+    step "7. Dive Into C4 Code: Node.js HMAC Signer (C3 -> C4)" {
+      explain "Drilling into HMAC Webhook Dispatcher reaches C4 Code: three minimal Node.js functions in checkout_service.js. Click </> Code (or press c) on any function card to inspect its syntax-highlighted source."
+      inspect "Node.js C4 Code" {
+        file: "examples/sample_src/checkout_service.js"
+        digest: "crypto.createHmac('sha256', secret)"
+        header: "X-Checkout-Signature: t=173448,v1=9f2c8a..."
+      }
+      drill_into payments.outbox_worker.hmac_signer
+      focus payments.outbox_worker.outbox_poller, payments.outbox_worker.hmac_signer.build_input, payments.outbox_worker.hmac_signer.compute_hmac, payments.outbox_worker.hmac_signer.post_webhook, webhook_sink
+      send payments.outbox_worker.hmac_signer.build_input -> payments.outbox_worker.hmac_signer.compute_hmac "173448.{\"journalId\":8841}"
+      send payments.outbox_worker.hmac_signer.compute_hmac -> payments.outbox_worker.hmac_signer.post_webhook "v1=9f2c8a... (HMAC-SHA256)"
+      send payments.outbox_worker.hmac_signer.post_webhook -> webhook_sink "POST /webhooks (200 OK)"
+      mutate payments.outbox_worker.hmac_signer.post_webhook [badge: "200 OK", accent: emerald]
     }
   }
 }

@@ -1,54 +1,85 @@
 ---
-name: rex-stage
-description: Visualize software architecture (C1-C4 drill-down), request flows, protocols, databases, concurrency, and algorithms as interactive animated GPU diagrams inside Rex using rex-stage (.c4stage). Use whenever the user asks to visualize/animate/explain a concept visually (/viz) OR whenever best judgement indicates an animated step-by-step diagram with state inspection will teach far faster than a wall of text.
+name: visioner
+description: Interactive GPU C4 Architecture, Visual Deep-Learning & Code-Spec engine (`visioner`) using `.vision` / `.c4stage` files inside Rex.
 ---
 
-# `rex-stage` — Visual Explanation & C4 Architecture Workflow
+# Visioner — Interactive GPU C4, Learning & Code-Spec Engine
 
-Replace long walls of explanatory text with a **concise 5–8 line mental model in chat** paired with an interactive, animated `.c4stage` visualization displayed live in the user's Rex Live Companion split (`Alt+Cmd+D`) or floating overlay (`Shift+Cmd+D`).
+`visioner` renders hierarchical IcePanel-grade C1–C4 architecture diagrams with on-demand concept animations, expandable Deep-Dive notes, and deterministic architecture-to-code contract extraction (`visioner spec`).
 
-## When to Trigger
+Choose the workflow skill that matches the user's intent:
 
-1. **Explicit request**: User runs `/viz` or asks to visualize, animate, or explain a topic visually.
-2. **Best judgement**: User asks how a multi-step protocol, database internal (MVCC, WAL, B-Tree, LSM), distributed consensus (Raft, 2PC), concurrency scheduler, or codebase architecture works—where stepping through animated packets and live state transitions teaches 5x faster than prose.
+- **Client C4 Solution Architecture & Live Demos (`/vis`)** → read `~/.agents/skills/vis/SKILL.md` (`[mode: c4]`)
+- **Concept & Repository Deep Learning (`/vis-learn`)** → read `~/.agents/skills/vis-learn/SKILL.md` (`[mode: learn]`)
+- **Architecture-to-Code Implementation (`/vis-build`)** → read `~/.agents/skills/vis-build/SKILL.md` (`[mode: build]`)
 
-## Authoring a `.c4stage` Visualization
+---
 
-Save ephemeral explanations to `/tmp/rex-stage/<topic-slug>.c4stage` (or inside a project's `architecture/<topic>.c4stage` / fenced ```` ```c4stage ```` block in `.md` when documenting a repo).
+## Core `.vision` / `.c4stage` Grammar
 
-### Design Rules for Fast Learning
-- **Zero manual coordinates**: Declare entities and relationships; `rex-stage` computes deterministic Sugiyama DAG layouts and Bézier ports automatically.
-- **Model deep, view at any level (`C1–C4`)**: Declare `actor`, `external`, `system`, `container`, `component` (plus `state`, `buffer`, `concept` for algorithms/CS internals) and write relationships once at the deepest dotted path (`customer -> payments.api.auth_mw`). `rex-stage` rolls them up automatically across `C1 ↔ C2 ↔ C3`.
-- **Attach real `source: "path/to/file:line"`** when explaining a codebase so clicking/pressing `Enter` on a leaf opens the inline syntax-highlighted C4 Code drawer.
-- **Always include an interactive `flow` with `explain` + `inspect`**:
-  - Every `step` must have a crisp 1–2 sentence `explain "..."` teaching *why* the step matters.
-  - Use `inspect "State" { key: "old -> new" }` to show concrete memory, header, lock, or DB row transitions.
-  - Use `send a -> b "payload"` (or `parallel { send ... }`) for animated packets and `mutate node [badge: "...", accent: emerald|amber|rose|cyan|violet]` for live state badges.
-  - Use `drill_into <path>` and `ascend_to <path|root>` to choreograph animated 3-phase C4 portal dives.
-  - Add a second `flow` block when comparing two approaches (e.g., *Optimistic vs Pessimistic Locking*) so the user can toggle with `f`.
+Both `.vision` and `.c4stage` files (as well as ```` ```vision ```` / ```` ```c4stage ```` Markdown blocks) are supported. Run `visioner schema` for a quick live cheat sheet.
 
-## CLI Workflow
+```vision
+workspace "Solution or Concept Title" [mode: c4] {
+  notes "## Mental Model\nOptional workspace deep dive opened with `e`."
 
-1. **Validate syntax & dotted paths**:
-   ```sh
-   rex-stage check /tmp/rex-stage/<slug>.c4stage --json
-   ```
-   Fix any reported `line`/`column` errors using the returned `suggestions`.
-2. **Push to the user's Live Companion (or open a right split if none is active)**:
-   ```sh
-   rex-stage open /tmp/rex-stage/<slug>.c4stage --split right
-   ```
-   If the user already has `stage-dock` (`Alt+Cmd+D`) or `stage-float` (`Shift+Cmd+D`) open, `rex-stage open` hot-morphs the existing pane automatically without creating duplicate splits.
-3. **Co-drive live during Q&A**:
-   ```sh
-   rex-stage flow step 2
-   rex-stage drill payments.risk
-   rex-stage ascend root
-   ```
-4. **Incremental surgical edits on existing architecture files**:
-   ```sh
-   rex-stage query arch.c4stage --scope payments --depth 2 --json
-   rex-stage model upsert arch.c4stage payments.risk.cache --kind cache --label "Feature Cache" --tech "Redis"
-   rex-stage model link arch.c4stage payments.risk.velocity -> payments.risk.cache "Lookup" --protocol "RESP"
-   ```
-5. **Reply concisely in chat**: 5–8 lines max (core mental model + 3 key takeaways + clickable `[<slug>.c4stage](file:///tmp/rex-stage/<slug>.c4stage)` link + reminder of `Space` Play, `←`/`→` Step, `Enter` Dive, `w` 120Hz window).
+  actor customer "Customer" "Short 1-sentence role"
+  external stripe "Stripe" "External payment processor"
+
+  system commerce "Commerce Platform" "Core domain platform" {
+    service api "Checkout API" "Validates cart and triggers payment" [tech: "Rust / Axum", status: proposed, source: "src/api.rs:12..48"] {
+      notes "## Under the Hood\nDetailed explanation or design rationale shown in the Deep Dive drawer."
+      component auth "JWT Guard" "Verifies Bearer tokens" [tech: "JWKS"]
+    }
+    database db "Orders DB" "Transactional order & outbox store" [tech: "PostgreSQL 17"]
+    api -> db "TX: order + outbox" [protocol: "SQL"]
+  }
+
+  customer -> commerce.api.auth "POST /v1/orders" [protocol: "HTTPS"]
+  commerce.api -> stripe "Capture PaymentIntent" [protocol: "HTTPS"]
+
+  flow order_flow "1. Order Lifecycle" {
+    step "1. Submit Order" {
+      explain "Concise 1-2 sentence explanation displayed in the bottom story strip."
+      notes "## Trade-offs & Failure Modes\n- Idempotency key prevents double charges on retries."
+      inspect "Request" {
+        idempotency_key: "idem_981"
+        status: "pending -> authorized"
+      }
+      level root
+      focus customer, commerce
+      send customer -> commerce "POST /v1/orders"
+      mutate commerce [badge: "AUTHORIZED", accent: emerald]
+    }
+  }
+}
+```
+
+### Purpose Modes (`[mode: c4 | learn | build]`)
+- **`c4`** (`C4 Architect`): Clean IcePanel canvas for client demos and solution scaffolding; highlights `[status: proposed]` cards with emerald dashed borders and `[status: risk]` flags.
+- **`learn`** (`Deep Learn`): Emphasizes `Deep Dive (e)` notes on workspaces, entities, and flow steps, plus `Notes` badges on annotated leaf cards.
+- **`build`** (`Code Build`): Displays `Code Linked X/Y` readiness and `⚡ Spec` pills on unlinked leaf entities ready to scaffold into real repository code.
+
+### Entity Lifecycle Statuses (`[status: ...]`)
+- `existing` (default) — live production system or component.
+- `proposed` — newly designed component (emerald dashed border + `Proposed` chip).
+- `implemented` — built and verified (`Built` chip).
+- `risk` — bottleneck, security risk, or deprecation candidate (coral `Risk` chip).
+
+### Authoring Rules for Crisp, Zero-Overlap Visuals
+1. **3–6 nodes per scope**; push detail into nested C2 containers and C3/C4 components.
+2. **Short edge labels** (2–4 words) + `[protocol: "HTTPS"|"gRPC"|"Kafka"|"SQL"]`.
+3. **Never write raw code walls inside cards** — link real files with `source: "path:start..end"` and put conceptual depth in `notes "..."`.
+4. **Always validate before opening**: `visioner check <file> --json`.
+
+---
+
+## Essential CLI Reference
+
+- **Validate**: `visioner check <file.vision> --json`
+- **Open / hot-reload in Rex right split**: `visioner open <file.vision> --purpose c4|learn|build --split right`
+- **Switch live viewer mode**: `visioner purpose c4|learn|build`
+- **Extract code-generation spec**: `visioner spec <file.vision> [entity_path] --json`
+- **Live viewer status**: `visioner status --json`
+- **Headless PNG verification**: `visioner verify <file.vision> --width 1280 --height 800 --snap /tmp/out.png`
+- **Viewer keys**: `/` or `g` Switcher (type to filter, `Tab` switches Project / Library), `m` Mode (`C4`/`Learn`/`Build`), `e` Deep Dive Notes, `f` Flows picker, `Enter` Dive / Code, `Backspace` Up, `c` Code drawer, `t` Themes, `w` 120 Hz Metal window.

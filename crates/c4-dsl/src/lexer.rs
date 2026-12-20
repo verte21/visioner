@@ -32,7 +32,7 @@ pub fn tokenize(source: &str, line_index: &LineIndex) -> (Vec<Token>, Vec<StageD
 
     while pos < len {
         let ch = bytes[pos];
-        if ch.is_ascii_whitespace() {
+        if ch.is_ascii_whitespace() || ch == b';' {
             pos += 1;
             continue;
         }
@@ -94,7 +94,7 @@ pub fn tokenize(source: &str, line_index: &LineIndex) -> (Vec<Token>, Vec<StageD
                 });
                 pos += 1;
             }
-            b':' => {
+            b':' | b'=' => {
                 tokens.push(Token {
                     kind: TokenKind::Colon,
                     span: ByteSpan { start: pos, end: pos + 1 },
@@ -115,6 +115,13 @@ pub fn tokenize(source: &str, line_index: &LineIndex) -> (Vec<Token>, Vec<StageD
                 });
                 pos += 1;
             }
+            b'-' if pos + 2 < len && bytes[pos + 1] == b'-' && bytes[pos + 2] == b'>' => {
+                tokens.push(Token {
+                    kind: TokenKind::Arrow,
+                    span: ByteSpan { start: pos, end: pos + 3 },
+                });
+                pos += 3;
+            }
             b'-' if pos + 1 < len && bytes[pos + 1] == b'>' => {
                 tokens.push(Token {
                     kind: TokenKind::Arrow,
@@ -122,7 +129,8 @@ pub fn tokenize(source: &str, line_index: &LineIndex) -> (Vec<Token>, Vec<StageD
                 });
                 pos += 2;
             }
-            b'"' => {
+            b'"' | b'\'' => {
+                let quote = ch;
                 let start = pos;
                 pos += 1;
                 let mut value = String::new();
@@ -131,19 +139,24 @@ pub fn tokenize(source: &str, line_index: &LineIndex) -> (Vec<Token>, Vec<StageD
                     let b = bytes[pos];
                     if b == b'\\' && pos + 1 < len {
                         pos += 1;
-                        match bytes[pos] {
-                            b'n' => value.push('\n'),
-                            b't' => value.push('\t'),
-                            b'r' => value.push('\r'),
-                            b'"' => value.push('"'),
-                            b'\\' => value.push('\\'),
-                            other => {
-                                value.push('\\');
-                                value.push(other as char);
+                        if let Some(escaped) = source[pos..].chars().next() {
+                            match escaped {
+                                'n' => value.push('\n'),
+                                't' => value.push('\t'),
+                                'r' => value.push('\r'),
+                                '"' => value.push('"'),
+                                '\'' => value.push('\''),
+                                '\\' => value.push('\\'),
+                                other => {
+                                    value.push('\\');
+                                    value.push(other);
+                                }
                             }
+                            pos += escaped.len_utf8();
+                        } else {
+                            break;
                         }
-                        pos += 1;
-                    } else if b == b'"' {
+                    } else if b == quote {
                         pos += 1;
                         terminated = true;
                         break;
@@ -176,7 +189,10 @@ pub fn tokenize(source: &str, line_index: &LineIndex) -> (Vec<Token>, Vec<StageD
                 let start = pos;
                 pos += 1;
                 while pos < len && is_ident_continue(bytes[pos]) {
-                    if bytes[pos] == b'-' && pos + 1 < len && bytes[pos + 1] == b'>' {
+                    if bytes[pos] == b'-'
+                        && ((pos + 1 < len && bytes[pos + 1] == b'>')
+                            || (pos + 2 < len && bytes[pos + 1] == b'-' && bytes[pos + 2] == b'>'))
+                    {
                         break;
                     }
                     pos += 1;

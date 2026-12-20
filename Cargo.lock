@@ -269,8 +269,6 @@ version = "0.1.0"
 dependencies = [
  "c4-model",
  "serde",
- "serde_json",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -287,7 +285,6 @@ name = "c4-model"
 version = "0.1.0"
 dependencies = [
  "serde",
- "serde_json",
  "thiserror 2.0.21",
 ]
 
@@ -310,7 +307,6 @@ dependencies = [
  "c4-portal-choreography",
  "rune",
  "rune-highlights",
- "rune-mermaid",
 ]
 
 [[package]]
@@ -1776,7 +1772,6 @@ dependencies = [
  "notify",
  "png",
  "rune",
- "rune-render",
  "serde",
  "serde_json",
 ]
@@ -1958,18 +1953,6 @@ dependencies = [
  "windows",
  "windows-core",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "rune-mermaid"
-version = "0.0.1"
-dependencies = [
- "js-sys",
- "procwatch",
- "rune",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
 ]
 
 [[package]]

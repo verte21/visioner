@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::C4WorkspaceModel;
-use crate::entity::{C4Entity, EntityLevel, EntityPath};
+use crate::entity::{C4Entity, EntityPath};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectedRelationship {
@@ -22,6 +22,8 @@ pub struct ProjectedScopeGraph {
     pub internal_entities: Vec<C4Entity>,
     pub external_context_neighbors: Vec<C4Entity>,
     pub relationships: Vec<ProjectedRelationship>,
+    #[serde(default)]
+    pub runtime_badge_entities: BTreeSet<EntityPath>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,11 +62,9 @@ pub fn project_scope(
     let internal_set: BTreeSet<EntityPath> =
         internal_entities.iter().map(|e| e.path.clone()).collect();
 
-    let boundary_is_container = boundary_entity
-        .as_ref()
-        .map(|e| e.level == EntityLevel::Container)
-        .unwrap_or(false);
-    let boundary_parent_system = boundary.and_then(|b| b.parent());
+    let boundary_ancestors: Vec<EntityPath> = boundary
+        .map(|b| b.ancestors())
+        .unwrap_or_default();
 
     let project_endpoint = |endpoint: &EntityPath| -> Option<ProjectedEndpoint> {
         for internal in &internal_set {
@@ -73,24 +73,25 @@ pub fn project_scope(
             }
         }
         if let Some(b) = boundary {
-            if endpoint == b {
+            if endpoint == b || b.is_descendant_of(endpoint) || endpoint.is_descendant_of(b) {
                 return None;
             }
-            if boundary_is_container {
-                if let Some(ref parent_sys) = boundary_parent_system {
-                    if endpoint.is_descendant_of(parent_sys) {
-                        let mut peer = endpoint.clone();
-                        while let Some(p) = peer.parent() {
-                            if &p == parent_sys {
-                                break;
-                            }
-                            peer = p;
+            if let Some(lca) = boundary_ancestors
+                .iter()
+                .rev()
+                .find(|anc| endpoint.is_descendant_of(anc))
+            {
+                let mut chain = endpoint.ancestors();
+                chain.push(endpoint.clone());
+                for candidate in chain {
+                    if candidate.is_descendant_of(lca) && workspace.entity(&candidate).is_some() {
+                        if &candidate != b && !b.is_descendant_of(&candidate) {
+                            return Some(ProjectedEndpoint::ExternalNeighbor(candidate));
                         }
-                        if workspace.entity(&peer).is_some() && &peer != b {
-                            return Some(ProjectedEndpoint::ExternalNeighbor(peer));
-                        }
+                        break;
                     }
                 }
+                return None;
             }
             let root = endpoint.root_ancestor();
             if workspace.entity(&root).is_some() && &root != b {
@@ -161,11 +162,14 @@ pub fn project_scope(
         .filter_map(|key| coalesced.remove(&key))
         .collect();
 
+    let runtime_badge_entities = workspace.runtime_badge_entities();
+
     ProjectedScopeGraph {
         boundary: boundary.cloned(),
         boundary_entity,
         internal_entities,
         external_context_neighbors,
         relationships,
+        runtime_badge_entities,
     }
 }

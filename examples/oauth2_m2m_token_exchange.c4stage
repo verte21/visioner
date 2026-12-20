@@ -1,0 +1,119 @@
+workspace "OAuth 2.0 — M2M Client Credentials & RFC 8693 Token Exchange" {
+  actor caller "API Caller / Cron Scheduler" "Sends external user requests to Edge Gateway or triggers nightly batch jobs"
+
+  system edge_platform "Order & Settlement Mesh" {
+    description "Zero-trust microservice mesh avoiding broad token forwarding (Confused Deputy)"
+
+    container edge_bff "Edge API Gateway" "Terminates external user JWT (aud=api.edge, broad scopes)" [kind: service, tech: "Node.js Edge", accent: indigo]
+    container orders_svc "Orders Microservice" "Exchanges broad user tokens for narrow downstream ledger tokens" [kind: service, tech: "Node.js Service", source: "examples/sample_src/oauth2_m2m_token_exchange.js:20..40", accent: cyan] {
+      component token_client "RFC 8693 Exchange Client" "Authenticates with EdDSA private_key_jwt and requests downscoped OBO tokens" [tech: "exchangeDownscopedOnBehalfOfToken()", source: "examples/sample_src/oauth2_m2m_token_exchange.js:20..40", accent: cyan] {
+        concept sign_assertion "buildPrivateKeyJwtAssertion()" "Signs 60s EdDSA JWT proving svc:orders identity with zero shared secrets" [tech: "crypto.sign EdDSA", source: "examples/sample_src/oauth2_m2m_token_exchange.js:3..18", accent: indigo]
+        concept request_obo "exchangeDownscopedOnBehalfOfToken()" "Trades broad user token for aud=ledger.internal & scope=ledger:debit" [tech: "RFC 8693 POST /token", source: "examples/sample_src/oauth2_m2m_token_exchange.js:20..40", accent: cyan]
+        concept call_downstream "Forward Narrowed Bearer JWT" "Calls Ledger Service with single-audience delegated token" [tech: "mTLS + Bearer", source: "examples/sample_src/oauth2_m2m_token_exchange.js:37..40", accent: emerald]
+      }
+      component cron_worker "Nightly Settlement Job" "Uses grant_type=client_credentials + private_key_jwt for headless M2M runs" [tech: "M2M Client Credentials", source: "examples/sample_src/oauth2_m2m_token_exchange.js:3..18", accent: violet]
+    }
+    container ledger_svc "Internal Ledger Service" "Enforces strict aud=ledger.internal, narrowed scope, and act.sub chain" [kind: service, tech: "enforceAudienceAndDelegationActor()", source: "examples/sample_src/oauth2_m2m_token_exchange.js:42..47", accent: emerald]
+  }
+
+  external internal_idp "Internal OAuth 2.0 STS" "Validates EdDSA service assertions and mints audience-restricted JWTs" [accent: amber]
+
+  caller -> edge_platform.edge_bff "POST /v1/orders (User JWT)" [protocol: "HTTPS"]
+  edge_platform.edge_bff -> edge_platform.orders_svc.token_client.sign_assertion "Forward user JWT (aud=api.edge)" [protocol: "gRPC"]
+  caller -> edge_platform.orders_svc.cron_worker "02:00 UTC Settlement Tick" [protocol: "Cron"]
+  edge_platform.orders_svc.token_client.sign_assertion -> edge_platform.orders_svc.token_client.request_obo "Signed EdDSA client_assertion"
+  edge_platform.orders_svc.token_client.request_obo -> internal_idp "POST /token (RFC 8693 OBO)" [protocol: "mTLS"]
+  edge_platform.orders_svc.cron_worker -> internal_idp "POST /token (client_credentials)" [protocol: "mTLS"]
+  edge_platform.orders_svc.token_client.request_obo -> edge_platform.orders_svc.token_client.call_downstream "Narrowed JWT (aud=ledger)"
+  edge_platform.orders_svc.token_client.call_downstream -> edge_platform.ledger_svc "Debit ledger (delegated JWT)" [protocol: "gRPC"]
+  edge_platform.orders_svc.cron_worker -> edge_platform.ledger_svc "Batch settle (M2M JWT)" [protocol: "gRPC"]
+
+  flow rfc8693_token_exchange "1. Zero-Trust Token Exchange (C1 -> C4 Walkthrough)" {
+    step "1. External User Token Arrives at Edge Gateway (C2)" {
+      explain "A user calls Edge API Gateway with a broad JWT (aud: api.edge, scope: orders:write profile:read). Forwarding that broad token directly to Internal Ledger would violate least privilege and enable Confused Deputy attacks."
+      inspect "Incoming Broad Token" {
+        sub: "usr_42"
+        aud: "api.edge (NOT valid at ledger.internal!)"
+        scope: "orders:write profile:read"
+      }
+      drill_into edge_platform
+      focus caller, edge_platform.edge_bff, edge_platform.orders_svc
+      send caller -> edge_platform.edge_bff "POST /v1/orders (aud=api.edge)"
+      send edge_platform.edge_bff -> edge_platform.orders_svc "CreateOrder + subject_token"
+      mutate edge_platform.edge_bff [badge: "aud=api.edge", accent: indigo]
+    }
+
+    step "2. Orders Service Exchanges Token at Internal STS (C2)" {
+      explain "Instead of forwarding the broad user JWT, Orders Microservice calls Internal OAuth 2.0 STS using RFC 8693 Token Exchange to mint a single-audience, downscoped token specifically for ledger.internal."
+      inspect "RFC 8693 Exchange Request" {
+        grant_type: "urn:ietf:params:oauth:grant-type:token-exchange"
+        subject_token: "Incoming usr_42 JWT"
+        audience: "ledger.internal"
+        scope: "ledger:debit (downscoped)"
+      }
+      drill_into edge_platform
+      focus edge_platform.orders_svc, internal_idp
+      send edge_platform.orders_svc -> internal_idp "POST /token (RFC 8693 + EdDSA assertion)"
+      mutate internal_idp [badge: "DOWNSCOPED", accent: amber]
+    }
+
+    step "3. Dive Into C4 Node.js Code: EdDSA Assertion & Exchange (C2 -> C4)" {
+      explain "Drilling into RFC 8693 Exchange Client reaches C4 Code: Orders signs a 60-second EdDSA private_key_jwt assertion (zero static client secrets!) and exchanges the subject_token. Click </> Code (or press c) on any card."
+      inspect "Node.js C4 Code (oauth2_m2m_token_exchange.js)" {
+        file: "examples/sample_src/oauth2_m2m_token_exchange.js"
+        assertion: "buildPrivateKeyJwtAssertion() -> EdDSA (60s)"
+        exchange: "exchangeDownscopedOnBehalfOfToken()"
+      }
+      drill_into edge_platform.orders_svc.token_client
+      focus edge_platform.orders_svc.token_client.sign_assertion, edge_platform.orders_svc.token_client.request_obo, edge_platform.orders_svc.token_client.call_downstream, internal_idp
+      send edge_platform.orders_svc.token_client.sign_assertion -> edge_platform.orders_svc.token_client.request_obo "EdDSA client_assertion (exp +60s)"
+      send edge_platform.orders_svc.token_client.request_obo -> internal_idp "POST /token (subject_token + aud=ledger.internal)"
+      send edge_platform.orders_svc.token_client.request_obo -> edge_platform.orders_svc.token_client.call_downstream "Minted OBO JWT (act: svc:orders)"
+      mutate edge_platform.orders_svc.token_client.sign_assertion [badge: "EdDSA 60s", accent: indigo]
+    }
+
+    step "4. Internal Ledger Enforces aud, Scope & Delegation Chain (C4 -> C2)" {
+      explain "Internal Ledger Service runs enforceAudienceAndDelegationActor(): it rejects any token whose aud != ledger.internal, checks scope=ledger:debit, and logs both the human (sub: usr_42) and delegating service (act.sub: svc:orders)."
+      inspect "Zero-Trust Delegation Audit" {
+        sub: "usr_42 (human principal)"
+        act_sub: "svc:orders (acting service)"
+        aud: "ledger.internal -> MATCH"
+        scope: "ledger:debit -> ALLOWED"
+      }
+      ascend_to edge_platform
+      focus edge_platform.orders_svc, edge_platform.ledger_svc
+      send edge_platform.orders_svc -> edge_platform.ledger_svc "DebitLedger (aud=ledger.internal, act=svc:orders)"
+      mutate edge_platform.ledger_svc [badge: "AUD + ACT OK", accent: emerald]
+    }
+  }
+
+  flow m2m_client_credentials "2. Headless M2M: Client Credentials + Private Key JWT" {
+    step "1. Nightly Settlement Job Triggers With No Human User (C3)" {
+      explain "When no human user is involved (e.g. a 02:00 UTC settlement batch), OAuth 2.0 uses grant_type=client_credentials. Instead of a static client_secret, the worker signs a short-lived EdDSA private_key_jwt assertion."
+      inspect "Secretless M2M Auth (RFC 7523)" {
+        grant_type: "client_credentials"
+        client_assertion_type: "jwt-bearer (EdDSA)"
+        static_secret_stored: "NONE (asymmetric keypair)"
+      }
+      drill_into edge_platform.orders_svc
+      focus caller, edge_platform.orders_svc.cron_worker, internal_idp
+      send caller -> edge_platform.orders_svc.cron_worker "02:00 UTC Settlement Tick"
+      send edge_platform.orders_svc.cron_worker -> internal_idp "POST /token (client_credentials + EdDSA JWT)"
+      mutate edge_platform.orders_svc.cron_worker [badge: "EdDSA ASSERTION", accent: violet]
+    }
+
+    step "2. STS Mints Machine-Only Token & Worker Settles Ledger (C3)" {
+      explain "STS verifies the worker's EdDSA public key and mints a short-lived machine token (sub: svc:settlement-cron, aud: ledger.internal, scope: ledger:settle) accepted by Internal Ledger Service."
+      inspect "M2M Machine Token" {
+        sub: "svc:settlement-cron"
+        aud: "ledger.internal"
+        scope: "ledger:settle"
+        exp: "300s (5m short-lived)"
+      }
+      drill_into edge_platform.orders_svc
+      focus edge_platform.orders_svc.cron_worker, internal_idp, edge_platform.ledger_svc
+      send edge_platform.orders_svc.cron_worker -> edge_platform.ledger_svc "BatchSettle (M2M Bearer JWT)"
+      mutate edge_platform.ledger_svc [badge: "BATCH SETTLED", accent: emerald]
+    }
+  }
+}

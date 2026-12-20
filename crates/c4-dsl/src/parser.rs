@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 
 use c4_model::{
     AccentTone, C4Entity, C4WorkspaceModel, CanonicalRelationship, EntityKind, EntityLevel,
-    EntityPath, FlowDefinition, FlowOperation, FlowStep, InspectGroup, SourceLocation,
+    EntityLifecycleStatus, EntityPath, FlowDefinition, FlowOperation, FlowStep, InspectGroup,
+    SourceLocation, WorkspacePurpose,
 };
 
 use crate::diagnostics::{ByteSpan, LineIndex, StageDiagnostic, suggest_entity_paths};
@@ -18,9 +19,12 @@ pub struct ParsedDocument {
     pub diagnostics: Vec<StageDiagnostic>,
 }
 
-struct ReferenceCheck {
-    raw_path: String,
-    span: ByteSpan,
+#[derive(Debug, Clone)]
+pub struct ReferenceCheck {
+    pub raw_path: String,
+    pub parent: Option<EntityPath>,
+    pub line: u32,
+    pub column: u32,
 }
 
 pub fn extract_c4stage_blocks(raw: &str, is_markdown: bool) -> Vec<(String, u32)> {
@@ -35,7 +39,7 @@ pub fn extract_c4stage_blocks(raw: &str, is_markdown: bool) -> Vec<(String, u32)
     for (idx, line) in raw.lines().enumerate() {
         let trimmed = line.trim();
         if !in_block {
-            if trimmed.starts_with("```c4stage") {
+            if trimmed.starts_with("```c4stage") || trimmed.starts_with("```vision") {
                 in_block = true;
                 block_start_line = idx as u32 + 1;
                 current.clear();
@@ -55,6 +59,19 @@ pub fn extract_c4stage_blocks(raw: &str, is_markdown: bool) -> Vec<(String, u32)
 }
 
 pub fn parse_c4stage(source: &str, line_offset: u32) -> ParsedDocument {
+    let (mut doc, ref_checks, rel_scopes) = parse_c4stage_unvalidated(source, line_offset);
+    finalize_workspace_references(&mut doc, &ref_checks, &rel_scopes);
+    doc
+}
+
+pub(crate) fn parse_c4stage_unvalidated(
+    source: &str,
+    line_offset: u32,
+) -> (
+    ParsedDocument,
+    Vec<ReferenceCheck>,
+    BTreeMap<String, Option<EntityPath>>,
+) {
     let line_index = LineIndex::new(source, line_offset);
     let (tokens, mut diagnostics) = tokenize(source, &line_index);
     let mut parser = Parser {
@@ -68,6 +85,7 @@ pub fn parse_c4stage(source: &str, line_offset: u32) -> ParsedDocument {
         includes: Vec::new(),
         diagnostics: Vec::new(),
         ref_checks: Vec::new(),
+        rel_scopes: BTreeMap::new(),
         edge_counter: 0,
         parallel_counter: 0,
     };
@@ -75,46 +93,270 @@ pub fn parse_c4stage(source: &str, line_offset: u32) -> ParsedDocument {
     parser.parse_root();
     diagnostics.extend(parser.diagnostics);
 
-    let known_paths: Vec<String> = parser
-        .workspace
-        .all_paths()
-        .into_iter()
-        .map(|p| p.as_str().to_string())
-        .collect();
-
-    for check in parser.ref_checks {
-        if let Ok(path) = EntityPath::parse(&check.raw_path) {
-            if parser.workspace.entity(&path).is_none() {
-                let (line, column) = parser.line_index.line_col(check.span.start);
-                diagnostics.push(StageDiagnostic {
-                    line,
-                    column,
-                    code: "E_UNKNOWN_ENTITY".to_string(),
-                    message: format!("unknown entity path '{}'", check.raw_path),
-                    suggestions: suggest_entity_paths(&check.raw_path, &known_paths, 3),
-                });
-            }
-        } else {
-            let (line, column) = parser.line_index.line_col(check.span.start);
-            diagnostics.push(StageDiagnostic {
-                line,
-                column,
-                code: "E_INVALID_PATH".to_string(),
-                message: format!("invalid dotted entity path '{}'", check.raw_path),
-                suggestions: suggest_entity_paths(&check.raw_path, &known_paths, 3),
-            });
-        }
-    }
-
-    ParsedDocument {
+    let doc = ParsedDocument {
         workspace: parser.workspace,
         entity_spans: parser.entity_spans,
         flow_spans: parser.flow_spans,
         workspace_close_offset: parser.workspace_close_offset,
         includes: parser.includes,
         diagnostics,
+    };
+    (doc, parser.ref_checks, parser.rel_scopes)
+}
+
+pub(crate) fn finalize_workspace_references(
+    doc: &mut ParsedDocument,
+    ref_checks: &[ReferenceCheck],
+    rel_scopes: &BTreeMap<String, Option<EntityPath>>,
+) {
+    let known_paths: Vec<String> = doc
+        .workspace
+        .all_paths()
+        .into_iter()
+        .map(|p| p.as_str().to_string())
+        .collect();
+
+    let mut resolved_map: BTreeMap<(Option<EntityPath>, String), EntityPath> = BTreeMap::new();
+    for check in ref_checks {
+        if let Some(resolved) = resolve_entity_ref(
+            &doc.workspace,
+            &known_paths,
+            check.parent.as_ref(),
+            &check.raw_path,
+        ) {
+            resolved_map.insert((check.parent.clone(), check.raw_path.clone()), resolved);
+        } else {
+            let code = if EntityPath::parse(&check.raw_path).is_ok() {
+                "E_UNKNOWN_ENTITY"
+            } else {
+                "E_INVALID_PATH"
+            };
+            doc.diagnostics.push(StageDiagnostic {
+                line: check.line,
+                column: check.column,
+                code: code.to_string(),
+                message: format!("unknown entity path '{}'", check.raw_path),
+                suggestions: suggest_entity_paths(&check.raw_path, &known_paths, 3),
+            });
+        }
+    }
+
+    rewrite_unresolved_references(&mut doc.workspace, &known_paths, &resolved_map, rel_scopes);
+    synthesize_missing_flow_relationships(&mut doc.workspace);
+}
+
+fn resolve_entity_ref(
+    workspace: &C4WorkspaceModel,
+    known_paths: &[String],
+    parent: Option<&EntityPath>,
+    raw_path: &str,
+) -> Option<EntityPath> {
+    if let Some(p) = parent {
+        if let Ok(nested) = p.join(raw_path) {
+            if workspace.entity(&nested).is_some() {
+                return Some(nested);
+            }
+        }
+    }
+    if let Ok(exact) = EntityPath::parse(raw_path) {
+        if workspace.entity(&exact).is_some() {
+            return Some(exact);
+        }
+    }
+    let suffix = format!(".{raw_path}");
+    let mut matches = known_paths
+        .iter()
+        .filter(|cand| cand.ends_with(&suffix))
+        .collect::<Vec<_>>();
+    if matches.len() == 1 {
+        return EntityPath::parse(matches.remove(0)).ok();
+    }
+    None
+}
+
+fn resolve_scoped_or_suffix(
+    workspace: &C4WorkspaceModel,
+    known_paths: &[String],
+    resolved_map: &BTreeMap<(Option<EntityPath>, String), EntityPath>,
+    parent: Option<&EntityPath>,
+    path: &EntityPath,
+) -> EntityPath {
+    if let Some(mapped) = resolved_map.get(&(parent.cloned(), path.as_str().to_string())) {
+        return mapped.clone();
+    }
+    if let Some(p) = parent
+        && let Ok(nested) = p.join(path.as_str())
+        && workspace.entity(&nested).is_some()
+    {
+        return nested;
+    }
+    if workspace.entity(path).is_some() {
+        return path.clone();
+    }
+    resolve_entity_ref(workspace, known_paths, parent, path.as_str())
+        .unwrap_or_else(|| path.clone())
+}
+
+fn rewrite_unresolved_references(
+    workspace: &mut C4WorkspaceModel,
+    known_paths: &[String],
+    resolved_map: &BTreeMap<(Option<EntityPath>, String), EntityPath>,
+    rel_scopes: &BTreeMap<String, Option<EntityPath>>,
+) {
+    let rewritten_rels: Vec<CanonicalRelationship> = workspace
+        .relationships()
+        .iter()
+        .map(|rel| {
+            let rel_parent = rel_scopes.get(&rel.id).and_then(|p| p.as_ref());
+            let mut updated = rel.clone();
+            updated.from = resolve_scoped_or_suffix(
+                workspace,
+                known_paths,
+                resolved_map,
+                rel_parent,
+                &rel.from,
+            );
+            updated.to = resolve_scoped_or_suffix(
+                workspace,
+                known_paths,
+                resolved_map,
+                rel_parent,
+                &rel.to,
+            );
+            updated
+        })
+        .collect();
+
+    let rewritten_flows: Vec<FlowDefinition> = workspace
+        .flows()
+        .iter()
+        .map(|flow| {
+            let mut next_flow = flow.clone();
+            for step in &mut next_flow.steps {
+                for op in &mut step.operations {
+                    match op {
+                        FlowOperation::SetLevel { scope } | FlowOperation::AscendTo { scope } => {
+                            if let Some(s) = scope {
+                                *s = resolve_scoped_or_suffix(
+                                    workspace,
+                                    known_paths,
+                                    resolved_map,
+                                    None,
+                                    s,
+                                );
+                            }
+                        }
+                        FlowOperation::DrillInto { target } => {
+                            *target = resolve_scoped_or_suffix(
+                                workspace,
+                                known_paths,
+                                resolved_map,
+                                None,
+                                target,
+                            );
+                        }
+                        FlowOperation::Focus { targets } => {
+                            for t in targets {
+                                *t = resolve_scoped_or_suffix(
+                                    workspace,
+                                    known_paths,
+                                    resolved_map,
+                                    None,
+                                    t,
+                                );
+                            }
+                        }
+                        FlowOperation::SendPacket { from, to, .. } => {
+                            *from = resolve_scoped_or_suffix(
+                                workspace,
+                                known_paths,
+                                resolved_map,
+                                None,
+                                from,
+                            );
+                            *to = resolve_scoped_or_suffix(
+                                workspace,
+                                known_paths,
+                                resolved_map,
+                                None,
+                                to,
+                            );
+                        }
+                        FlowOperation::MutateNode { target, .. } => {
+                            *target = resolve_scoped_or_suffix(
+                                workspace,
+                                known_paths,
+                                resolved_map,
+                                None,
+                                target,
+                            );
+                        }
+                    }
+                }
+            }
+            next_flow
+        })
+        .collect();
+
+    let mut rebuilt = C4WorkspaceModel::new(workspace.title.clone());
+    rebuilt.purpose = workspace.purpose;
+    rebuilt.notes = workspace.notes.clone();
+    for entity in workspace.entities().cloned() {
+        rebuilt.upsert_entity(entity);
+    }
+    for rel in rewritten_rels {
+        rebuilt.add_relationship(rel);
+    }
+    for flow in rewritten_flows {
+        rebuilt.add_flow(flow);
+    }
+    *workspace = rebuilt;
+}
+
+fn synthesize_missing_flow_relationships(workspace: &mut C4WorkspaceModel) {
+    let existing: Vec<(EntityPath, EntityPath)> = workspace
+        .relationships()
+        .iter()
+        .map(|r| (r.from.clone(), r.to.clone()))
+        .collect();
+    let mut additions = Vec::new();
+    let mut counter = workspace.relationships().len();
+
+    for flow in workspace.flows() {
+        for step in &flow.steps {
+            for op in &step.operations {
+                if let FlowOperation::SendPacket { from, to, payload, .. } = op {
+                    if from == to || workspace.entity(from).is_none() || workspace.entity(to).is_none() {
+                        continue;
+                    }
+                    let already_covered = existing.iter().chain(additions.iter().map(|r: &CanonicalRelationship| (&r.from, &r.to)).map(|(a, b)| (a.clone(), b.clone())).collect::<Vec<_>>().iter()).any(|(ef, et)| {
+                        (ef.is_same_or_descendant_of(from) || from.is_same_or_descendant_of(ef))
+                            && (et.is_same_or_descendant_of(to) || to.is_same_or_descendant_of(et))
+                    });
+                    if !already_covered {
+                        counter += 1;
+                        additions.push(CanonicalRelationship {
+                            id: format!("flow_edge_{counter}"),
+                            from: from.clone(),
+                            to: to.clone(),
+                            label: payload.clone(),
+                            protocol: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    for rel in additions {
+        workspace.add_relationship(rel);
     }
 }
+
+const FALLBACK_EOF_TOKEN: Token = Token {
+    kind: TokenKind::Eof,
+    span: ByteSpan { start: 0, end: 0 },
+};
 
 struct Parser {
     tokens: Vec<Token>,
@@ -127,19 +369,34 @@ struct Parser {
     includes: Vec<String>,
     diagnostics: Vec<StageDiagnostic>,
     ref_checks: Vec<ReferenceCheck>,
+    rel_scopes: BTreeMap<String, Option<EntityPath>>,
     edge_counter: usize,
     parallel_counter: u32,
 }
 
 impl Parser {
     fn peek(&self) -> &Token {
-        self.tokens.get(self.pos).unwrap_or_else(|| self.tokens.last().unwrap())
+        self.tokens
+            .get(self.pos)
+            .or_else(|| self.tokens.last())
+            .unwrap_or(&FALLBACK_EOF_TOKEN)
     }
 
     fn peek_at(&self, offset: usize) -> &Token {
         self.tokens
             .get(self.pos + offset)
-            .unwrap_or_else(|| self.tokens.last().unwrap())
+            .or_else(|| self.tokens.last())
+            .unwrap_or(&FALLBACK_EOF_TOKEN)
+    }
+
+    fn record_ref_check(&mut self, raw_path: String, parent: Option<EntityPath>, span: ByteSpan) {
+        let (line, column) = self.line_index.line_col(span.start);
+        self.ref_checks.push(ReferenceCheck {
+            raw_path,
+            parent,
+            line,
+            column,
+        });
     }
 
     fn bump(&mut self) -> Token {
@@ -208,6 +465,15 @@ impl Parser {
                     if let Some(title) = self.expect_string("workspace title") {
                         self.workspace.title = title;
                     }
+                    let attrs = self.parse_optional_attributes();
+                    if let Some(raw_mode) = attrs.get("mode").or_else(|| attrs.get("purpose"))
+                        && let Some(purpose) = WorkspacePurpose::parse(raw_mode)
+                    {
+                        self.workspace.purpose = purpose;
+                    }
+                    if let Some(ws_notes) = attrs.get("notes").or_else(|| attrs.get("deep_dive")) {
+                        self.workspace.notes = Some(ws_notes.clone());
+                    }
                     if self.expect_lbrace() {
                         self.parse_block_items(None, EntityLevel::Root);
                         if matches!(self.peek().kind, TokenKind::RBrace) {
@@ -245,8 +511,10 @@ impl Parser {
             }
         }
 
-        if matches!(self.peek_at(1).kind, TokenKind::Arrow) {
-            self.parse_relationship();
+        if matches!(self.peek().kind, TokenKind::Ident(_))
+            && matches!(self.peek_at(1).kind, TokenKind::Arrow)
+        {
+            self.parse_relationship(parent);
             return;
         }
 
@@ -261,6 +529,31 @@ impl Parser {
                     self.includes.push(path);
                 }
             }
+            "mode" | "purpose" => {
+                let raw = match self.peek().kind.clone() {
+                    TokenKind::Ident(s) | TokenKind::StringLit(s) => {
+                        self.bump();
+                        Some(s)
+                    }
+                    _ => None,
+                };
+                if let Some(raw_mode) = raw
+                    && let Some(purpose) = WorkspacePurpose::parse(&raw_mode)
+                {
+                    self.workspace.purpose = purpose;
+                }
+            }
+            "notes" | "deep_dive" => {
+                if let Some(body) = self.expect_string("notes") {
+                    if let Some(parent_path) = parent {
+                        if let Some(entity) = self.workspace.entity_mut(parent_path) {
+                            entity.notes = Some(body);
+                        }
+                    } else {
+                        self.workspace.notes = Some(body);
+                    }
+                }
+            }
             "description" => {
                 if let Some(desc) = self.expect_string("description") {
                     if let Some(parent_path) = parent {
@@ -272,11 +565,21 @@ impl Parser {
             }
             "extend" => {
                 if let Some((raw_target, target_span)) = self.expect_ident("extend target") {
-                    self.ref_checks.push(ReferenceCheck {
-                        raw_path: raw_target.clone(),
-                        span: target_span,
-                    });
-                    if let Ok(target_path) = EntityPath::parse(&raw_target) {
+                    self.record_ref_check(raw_target.clone(), parent.cloned(), target_span);
+                    let resolved_target = match parent {
+                        Some(p) => {
+                            if let Ok(exact) = EntityPath::parse(&raw_target)
+                                && (exact.is_descendant_of(p)
+                                    || self.workspace.entity(&exact).is_some())
+                            {
+                                Some(exact)
+                            } else {
+                                p.join(&raw_target).ok()
+                            }
+                        }
+                        None => EntityPath::parse(&raw_target).ok(),
+                    };
+                    if let Some(target_path) = resolved_target {
                         let child_level = match target_path.depth() {
                             1 => EntityLevel::Container,
                             _ => EntityLevel::Component,
@@ -293,8 +596,9 @@ impl Parser {
             "flow" => {
                 self.parse_flow(kw_span.start);
             }
-            "actor" | "external" | "system" | "container" | "component" | "state" | "buffer"
-            | "concept" => {
+            "actor" | "person" | "user" | "external" | "system" | "container" | "service"
+            | "api" | "webapp" | "frontend" | "mobile" | "database" | "db" | "cache"
+            | "queue" | "worker" | "storage" | "component" | "state" | "buffer" | "concept" => {
                 self.parse_entity(&keyword, kw_span.start, parent, default_level, pending_todos);
             }
             other => {
@@ -341,16 +645,23 @@ impl Parser {
         };
 
         let level = match keyword {
-            "actor" | "external" | "system" => EntityLevel::Root,
+            "actor" | "person" | "user" | "external" | "system" => EntityLevel::Root,
             "container" => EntityLevel::Container,
             "component" => EntityLevel::Component,
             _ => default_level,
         };
         let default_kind = match keyword {
-            "actor" => EntityKind::Actor,
+            "actor" | "person" | "user" => EntityKind::Actor,
             "external" => EntityKind::ExternalSystem,
             "system" => EntityKind::SoftwareSystem,
-            "container" => EntityKind::Service,
+            "container" | "service" | "api" => EntityKind::Service,
+            "webapp" | "frontend" => EntityKind::WebApp,
+            "mobile" => EntityKind::Mobile,
+            "database" | "db" => EntityKind::Database,
+            "cache" => EntityKind::Cache,
+            "queue" => EntityKind::Queue,
+            "worker" => EntityKind::Worker,
+            "storage" => EntityKind::Storage,
             "component" => EntityKind::Component,
             "state" => EntityKind::State,
             "buffer" => EntityKind::Buffer,
@@ -368,6 +679,15 @@ impl Parser {
         entity.source = attrs.get("source").and_then(|s| SourceLocation::parse(s));
         entity.initial_badge = attrs.get("badge").cloned();
         entity.accent = attrs.get("accent").and_then(|a| AccentTone::parse(a));
+        if let Some(raw_status) = attrs.get("status")
+            && let Some(status) = EntityLifecycleStatus::parse(raw_status)
+        {
+            entity.status = status;
+        }
+        entity.notes = attrs
+            .get("notes")
+            .or_else(|| attrs.get("deep_dive"))
+            .cloned();
         if let Some(raw_tags) = attrs.get("tags") {
             entity.tags = raw_tags
                 .split(',')
@@ -400,7 +720,7 @@ impl Parser {
         );
     }
 
-    fn parse_relationship(&mut self) {
+    fn parse_relationship(&mut self, parent: Option<&EntityPath>) {
         let Some((from_raw, from_span)) = self.expect_ident("relationship source") else {
             return;
         };
@@ -417,19 +737,26 @@ impl Parser {
         };
         let attrs = self.parse_optional_attributes();
 
-        self.ref_checks.push(ReferenceCheck {
-            raw_path: from_raw.clone(),
-            span: from_span,
-        });
-        self.ref_checks.push(ReferenceCheck {
-            raw_path: to_raw.clone(),
-            span: to_span,
-        });
+        self.record_ref_check(from_raw.clone(), parent.cloned(), from_span);
+        self.record_ref_check(to_raw.clone(), parent.cloned(), to_span);
 
-        if let (Ok(from), Ok(to)) = (EntityPath::parse(&from_raw), EntityPath::parse(&to_raw)) {
+        let resolve_scoped = |raw: &str| -> Option<EntityPath> {
+            if let Some(p) = parent {
+                if let Ok(nested) = p.join(raw) {
+                    if self.workspace.entity(&nested).is_some() {
+                        return Some(nested);
+                    }
+                }
+            }
+            EntityPath::parse(raw).ok()
+        };
+
+        if let (Some(from), Some(to)) = (resolve_scoped(&from_raw), resolve_scoped(&to_raw)) {
             self.edge_counter += 1;
+            let edge_id = format!("edge_{}", self.edge_counter);
+            self.rel_scopes.insert(edge_id.clone(), parent.cloned());
             self.workspace.add_relationship(CanonicalRelationship {
-                id: format!("edge_{}", self.edge_counter),
+                id: edge_id,
                 from,
                 to,
                 label,
@@ -499,6 +826,11 @@ impl Parser {
                         step.explain = Some(text);
                     }
                 }
+                "notes" | "deep_dive" => {
+                    if let Some(body) = self.expect_string("step notes") {
+                        step.notes = Some(body);
+                    }
+                }
                 "inspect" => {
                     let title = if matches!(self.peek().kind, TokenKind::StringLit(_)) {
                         self.expect_string("inspect title").unwrap_or_else(|| "State".to_string())
@@ -544,7 +876,7 @@ impl Parser {
                         if raw == "root" {
                             step.operations.push(FlowOperation::SetLevel { scope: None });
                         } else {
-                            self.ref_checks.push(ReferenceCheck { raw_path: raw.clone(), span });
+                            self.record_ref_check(raw.clone(), None, span);
                             if let Ok(path) = EntityPath::parse(&raw) {
                                 step.operations.push(FlowOperation::SetLevel { scope: Some(path) });
                             }
@@ -555,7 +887,7 @@ impl Parser {
                     let mut targets = Vec::new();
                     while let TokenKind::Ident(raw) = self.peek().kind.clone() {
                         let span = self.bump().span;
-                        self.ref_checks.push(ReferenceCheck { raw_path: raw.clone(), span });
+                        self.record_ref_check(raw.clone(), None, span);
                         if let Ok(path) = EntityPath::parse(&raw) {
                             targets.push(path);
                         }
@@ -569,7 +901,7 @@ impl Parser {
                 }
                 "drill_into" => {
                     if let Some((raw, span)) = self.expect_ident("drill_into target") {
-                        self.ref_checks.push(ReferenceCheck { raw_path: raw.clone(), span });
+                        self.record_ref_check(raw.clone(), None, span);
                         if let Ok(target) = EntityPath::parse(&raw) {
                             step.operations.push(FlowOperation::DrillInto { target });
                         }
@@ -580,7 +912,7 @@ impl Parser {
                         if raw == "root" {
                             step.operations.push(FlowOperation::AscendTo { scope: None });
                         } else {
-                            self.ref_checks.push(ReferenceCheck { raw_path: raw.clone(), span });
+                            self.record_ref_check(raw.clone(), None, span);
                             if let Ok(path) = EntityPath::parse(&raw) {
                                 step.operations.push(FlowOperation::AscendTo { scope: Some(path) });
                             }
@@ -602,14 +934,8 @@ impl Parser {
                     } else {
                         String::new()
                     };
-                    self.ref_checks.push(ReferenceCheck {
-                        raw_path: from_raw.clone(),
-                        span: from_span,
-                    });
-                    self.ref_checks.push(ReferenceCheck {
-                        raw_path: to_raw.clone(),
-                        span: to_span,
-                    });
+                    self.record_ref_check(from_raw.clone(), None, from_span);
+                    self.record_ref_check(to_raw.clone(), None, to_span);
                     if let (Ok(from), Ok(to)) =
                         (EntityPath::parse(&from_raw), EntityPath::parse(&to_raw))
                     {
@@ -633,7 +959,7 @@ impl Parser {
                 }
                 "mutate" => {
                     if let Some((raw, span)) = self.expect_ident("mutate target") {
-                        self.ref_checks.push(ReferenceCheck { raw_path: raw.clone(), span });
+                        self.record_ref_check(raw.clone(), None, span);
                         let attrs = self.parse_optional_attributes();
                         if let Ok(target) = EntityPath::parse(&raw) {
                             step.operations.push(FlowOperation::MutateNode {

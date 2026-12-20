@@ -1,0 +1,207 @@
+workspace "Event-Driven Commerce & Billing Platform (C1-C4)" {
+  actor customer "Customer" "Web & Mobile shopper placing orders and viewing live status"
+  actor merchant_ops "Merchant Ops" "Monitors order fulfillment, disputes, and settlement ledgers" [accent: amber]
+  external stripe "Stripe Acquiring" "Card authorization, 3DS challenge, and funds capture" [accent: violet]
+  external notifier "Notifications (SendGrid/APNs)" "Delivers order receipts and refund alerts" [accent: cyan]
+
+  system commerce "Commerce Core Platform" {
+    description "Owns checkout intake, order lifecycle, stock reservations, and domain event mesh"
+
+    container gateway "API Gateway" "Edge TLS termination, JWT auth, and idempotency keys" [kind: service, tech: "Rust / Axum Edge", accent: cyan] {
+      component jwt_guard "JWT & Rate Guard" "Validates customer tokens and enforces per-key quotas" [tech: "JWKS + Token Bucket", source: "examples/sample_src/checkout_api.rs:6..11", accent: cyan]
+      component idem_router "Idempotency Router" "Deduplicates client retries using Redis lock keys" [tech: "Idempotency-Key Header", source: "examples/sample_src/checkout_api.rs:13..20", accent: indigo]
+    }
+
+    container orders "Order Service" "Orchestrates order aggregate, Saga state, and atomic outbox writes" [kind: service, tech: "Rust / DDD Core", accent: blue] {
+      component aggregate "Order Aggregate" "Validates line items and enforces state machine transitions" [tech: "Pure Domain Model", source: "examples/sample_src/outbox_relay.rs:8..25", accent: blue]
+      component saga_coord "Saga Coordinator" "Tracks stock reservation and payment capture replies" [tech: "Event-Driven Saga", source: "examples/sample_src/checkout_api.rs:13..20", accent: violet]
+      component outbox_relay "Transactional Outbox Relay" "Polls committed outbox rows and publishes to Kafka" [tech: "FOR UPDATE SKIP LOCKED", source: "examples/sample_src/outbox_relay.rs:27..35", accent: emerald]
+    }
+
+    container inventory "Inventory Service" "Reserves SKU quantities with TTL expiry and rollback support" [kind: service, tech: "Go / gRPC", accent: emerald] {
+      component reserve_consumer "Reservation Consumer" "Atomically decrements available stock on OrderCreated" [tech: "Optimistic Locking", accent: emerald]
+      component ttl_sweeper "TTL Expiry Sweeper" "Releases abandoned reservations after 15 minutes" [tech: "Cron Sweeper", accent: amber]
+    }
+
+    container orders_db "Orders & Outbox DB" "Stores orders and outbox events in one ACID transaction" [kind: database, tech: "PostgreSQL 17", accent: amber]
+    container kafka "Domain Event Mesh" "Durable partitioned log decoupling orders, inventory, and billing" [kind: queue, tech: "Apache Kafka", accent: violet]
+  }
+
+  system billing "Billing & Risk Platform" {
+    description "Scores fraud risk, captures funds via Stripe, and posts double-entry ledger journals"
+
+    container fraud "Fraud Scoring Engine" "Evaluates velocity windows and ONNX risk trees in < 8ms" [kind: service, tech: "Rust / ONNX", accent: rose] {
+      component velocity "Velocity Rules" "Counts 5-minute card and device bursts" [tech: "Sliding Window", source: "examples/sample_src/risk_scorer.rs:1..8", accent: amber]
+      component onnx_model "ONNX GBT Scorer" "Scores transaction feature vector into ALLOW/REVIEW/BLOCK" [tech: "Gradient Boosted Trees", source: "examples/sample_src/risk_scorer.rs:10..13", accent: rose]
+    }
+
+    container pay_worker "Payment Capture Worker" "Executes Stripe captures and emits compensation on decline" [kind: worker, tech: "Rust / Tokio Worker", accent: violet] {
+      component stripe_client "Stripe Circuit Breaker" "Calls Stripe API with bounded retries and timeouts" [tech: "HTTPS + Backoff", accent: violet]
+      component compensator "Compensation Handler" "Publishes PaymentDeclined to release reserved inventory" [tech: "Saga Rollback", accent: rose]
+    }
+
+    container ledger "Double-Entry Ledger" "Appends balanced debit/credit journals for every settlement" [kind: service, tech: "Rust / Accounting Core", accent: emerald]
+    container ledger_db "Immutable Ledger DB" "Append-only financial journal with audit checksums" [kind: database, tech: "PostgreSQL 17", accent: amber]
+  }
+
+  customer -> commerce.gateway.jwt_guard "POST /v1/orders" [protocol: "HTTPS"]
+  merchant_ops -> billing.ledger "Audit settlements" [protocol: "HTTPS"]
+  commerce.gateway.jwt_guard -> commerce.gateway.idem_router "Verified claim"
+  commerce.gateway.idem_router -> commerce.orders.aggregate "CreateOrderCmd" [protocol: "gRPC"]
+  commerce.orders.aggregate -> commerce.orders_db "TX: order + outbox" [protocol: "SQL"]
+  commerce.orders.outbox_relay -> commerce.kafka "OrderCreated" [protocol: "Kafka"]
+  commerce.kafka -> commerce.inventory.reserve_consumer "OrderCreated" [protocol: "Kafka"]
+  commerce.inventory.ttl_sweeper -> commerce.inventory.reserve_consumer "Expire stale holds"
+  commerce.inventory.reserve_consumer -> commerce.kafka "StockReserved" [protocol: "Kafka"]
+  commerce.kafka -> commerce.orders.saga_coord "Saga reply events" [protocol: "Kafka"]
+  commerce.kafka -> billing.pay_worker.stripe_client "StockReserved" [protocol: "Kafka"]
+  billing.pay_worker.stripe_client -> billing.fraud.velocity "ScoreRiskReq" [protocol: "gRPC"]
+  billing.fraud.velocity -> billing.fraud.onnx_model "FeatureVector"
+  billing.pay_worker.stripe_client -> stripe "Capture Intent" [protocol: "HTTPS"]
+  billing.pay_worker.stripe_client -> billing.ledger "Post settlement" [protocol: "gRPC"]
+  billing.pay_worker.compensator -> commerce.kafka "PaymentDeclined" [protocol: "Kafka"]
+  billing.ledger -> billing.ledger_db "Append journal" [protocol: "SQL"]
+  billing.ledger -> notifier "Send receipt" [protocol: "HTTPS"]
+
+  flow order_happy_path "1. Order Flow" {
+    step "1. Customer Submits Idempotent Order" {
+      explain "At C1 Context, deep component links roll up into system arrows. Customer submits POST /v1/orders with an Idempotency-Key so network retries never create duplicate orders."
+      inspect "Checkout Command" {
+        endpoint: "POST /v1/orders ($189.00)"
+        idempotency_key: "idem_88f1c (24h TTL)"
+        order_state: "NEW -> PENDING_STOCK"
+      }
+      level root
+      focus customer, commerce
+      send customer -> commerce "POST /v1/orders ($189, idem_88f1c)"
+      mutate commerce [badge: "PENDING_STOCK", accent: cyan]
+    }
+
+    step "2. Commerce Reserves Stock & Triggers Billing" {
+      explain "Commerce Core commits the order + outbox row atomically, reserves inventory, and publishes StockReserved onto Kafka for Billing & Risk Platform to process asynchronously."
+      inspect "Cross-System Handoff" {
+        stock_lock: "SKU-402 x 2 -> RESERVED (15m TTL)"
+        event_topic: "commerce.inventory.reserved.v1"
+        coupling: "Async event (no synchronous chain)"
+      }
+      level root
+      focus commerce, billing
+      send commerce -> billing "Kafka: StockReserved (ord_9912)"
+      mutate billing [badge: "RISK CHECK", accent: amber]
+    }
+
+    step "3. Billing Scores Fraud & Captures at Stripe" {
+      explain "Billing & Risk evaluates ML fraud score (0.03 ALLOW), captures funds at Stripe Acquiring, and records balanced debit/credit entries in the Immutable Ledger."
+      inspect "Acquiring & Ledger" {
+        fraud_score: "0.03 -> ALLOW"
+        stripe_intent: "pi_7Kx -> CAPTURED ($189.00)"
+        ledger_journal: "#44102 BALANCED"
+      }
+      level root
+      focus billing, stripe
+      send billing -> stripe "Capture PaymentIntent ($189)"
+      mutate stripe [badge: "CAPTURED", accent: emerald]
+      mutate billing [badge: "LEDGER #44102", accent: emerald]
+    }
+
+    step "4. Customer Receives Confirmation Receipt" {
+      explain "Once settled in the double-entry ledger, Billing notifies the Notifications provider to email/push the receipt while Merchant Ops can audit the committed journal immediately."
+      inspect "Final State" {
+        order_status: "PENDING_STOCK -> CONFIRMED"
+        receipt: "Queued via SendGrid / APNs"
+        audit_visibility: "Real-time for Merchant Ops"
+      }
+      level root
+      focus billing, notifier, merchant_ops
+      send billing -> notifier "Send order receipt (ord_9912)"
+      mutate notifier [badge: "RECEIPT SENT", accent: cyan]
+    }
+  }
+
+  flow outbox_saga "2. Outbox Saga" {
+    step "1. API Gateway Validates & Routes Order" {
+      explain "Inside Commerce Core (C2), API Gateway checks the customer JWT and Idempotency-Key before forwarding a validated CreateOrderCmd over gRPC to Order Service."
+      inspect "Edge Intake" {
+        jwt_status: "VALID (sub=usr_42)"
+        idempotency: "FIRST_SEEN -> LOCKED"
+      }
+      drill_into commerce
+      focus customer, commerce.gateway, commerce.orders
+      send customer -> commerce.gateway "POST /v1/orders (Bearer JWT)"
+      send commerce.gateway -> commerce.orders "gRPC CreateOrderCmd"
+      mutate commerce.orders [badge: "VALIDATED", accent: cyan]
+    }
+
+    step "2. Single ACID Commit: Order + Outbox Row" {
+      explain "To avoid dual-write bugs (DB succeeds, Kafka fails), Order Service writes BOTH the order row AND the outbox event inside one PostgreSQL transaction."
+      inspect "PostgreSQL ACID Tx" {
+        orders_table: "INSERT ord_9912 (PENDING)"
+        outbox_table: "INSERT evt_9912 (UNPUBLISHED)"
+        dual_write_risk: "ELIMINATED"
+      }
+      drill_into commerce
+      focus commerce.orders, commerce.orders_db
+      send commerce.orders -> commerce.orders_db "COMMIT order + outbox row"
+      mutate commerce.orders_db [badge: "TX COMMITTED", accent: amber]
+    }
+
+    step "3. Outbox Relay Publishes to Kafka" {
+      explain "The Outbox Relay polls unpublished rows with FOR UPDATE SKIP LOCKED and publishes OrderCreated to Kafka—guaranteeing at-least-once delivery even across crashes."
+      inspect "Relay Delivery" {
+        poll_query: "SELECT ... FOR UPDATE SKIP LOCKED"
+        kafka_topic: "commerce.orders.created.v1"
+        outbox_row: "UNPUBLISHED -> SENT"
+      }
+      drill_into commerce
+      focus commerce.orders, commerce.orders_db, commerce.kafka
+      send commerce.orders -> commerce.kafka "Relay OrderCreated from outbox"
+      mutate commerce.kafka [badge: "OFFSET 88412", accent: violet]
+    }
+
+    step "4. Inventory Service Reserves Stock & Emits Reply" {
+      explain "Inventory Service consumes OrderCreated, reserves SKU-402 with optimistic locking, and publishes StockReserved back to Kafka for Billing & Risk Platform."
+      inspect "Inventory Reservation" {
+        sku_402_available: "14 -> 12"
+        reservation_ttl: "15 minutes"
+        next_consumer: "Billing & Risk Platform"
+      }
+      drill_into commerce
+      focus commerce.kafka, commerce.inventory, billing
+      send commerce.kafka -> commerce.inventory "Consume OrderCreated"
+      mutate commerce.inventory [badge: "STOCK LOCKED", accent: emerald]
+      send commerce.inventory -> commerce.kafka "Emit StockReserved"
+      send commerce.kafka -> billing "Deliver StockReserved"
+    }
+  }
+
+  flow saga_rollback "3. Saga Rollback" {
+    step "1. Billing Emits PaymentDeclined on Stripe Failure" {
+      explain "When Stripe declines the card (insufficient funds or 3DS failure), Billing's Compensation Handler publishes PaymentDeclined back onto Commerce's Kafka Event Mesh."
+      inspect "Decline Event" {
+        stripe_error: "card_declined (insufficient_funds)"
+        compensation_event: "PaymentDeclined (ord_9912)"
+      }
+      drill_into commerce
+      focus billing, commerce.kafka
+      send billing -> commerce.kafka "Publish PaymentDeclined (ord_9912)"
+      mutate commerce.kafka [badge: "DECLINED", accent: rose]
+    }
+
+    step "2. Order Marks Failed & Inventory Releases Stock" {
+      explain "Both Order Service and Inventory Service react to PaymentDeclined in parallel: Order transitions to CANCELLED and Inventory restores the 2 reserved units immediately."
+      inspect "Saga Compensation" {
+        order_state: "PENDING_STOCK -> CANCELLED"
+        sku_402_available: "12 -> 14 (RELEASED)"
+        customer_alert: "Payment failed notice sent"
+      }
+      drill_into commerce
+      focus commerce.kafka, commerce.orders, commerce.inventory
+      parallel {
+        send commerce.kafka -> commerce.orders "PaymentDeclined -> CANCEL"
+        send commerce.kafka -> commerce.inventory "PaymentDeclined -> RELEASE"
+      }
+      mutate commerce.orders [badge: "CANCELLED", accent: rose]
+      mutate commerce.inventory [badge: "STOCK RESTORED", accent: emerald]
+    }
+  }
+}

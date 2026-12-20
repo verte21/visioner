@@ -1,11 +1,9 @@
 [package]
 name = "c4-dsl"
-version = "0.1.0"
-edition = "2024"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 
 [dependencies]
-c4-model = { path = "../c4-model" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-thiserror = "2"
+c4-model = { workspace = true }
+serde = { workspace = true }

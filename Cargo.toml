@@ -25,13 +25,8 @@ c4-rune-view = { path = "crates/c4-rune-view" }
 kitty-shm-presenter = { path = "crates/kitty-shm-presenter" }
 
 rune = { path = "vendor/rune/crates/rune", default-features = false, features = ["cpu-boot", "embedded-fonts", "json", "metal-backend", "png", "svg", "wayland-csd-frame", "wayland-csd-title", "wgpu-metal-fallback"] }
-rune-core = { path = "vendor/rune/crates/rune-core", default-features = false, features = ["json"] }
-rune-render = { path = "vendor/rune/crates/rune-render", default-features = false }
 rune-motion = { path = "vendor/rune/crates/rune-motion" }
-rune-taffy = { path = "vendor/rune/crates/rune-taffy" }
-rune-text = { path = "vendor/rune/crates/rune-text", default-features = false, features = ["embedded-fonts"] }
 rune-highlights = { path = "vendor/rune/crates/rune-highlights" }
-rune-mermaid = { path = "vendor/rune/crates/rune-mermaid" }
 
 anyhow = "1"
 base64 = "0.22"
@@ -44,7 +39,6 @@ png = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 skrifa = { version = "0.44", default-features = false, features = ["std"] }
-taffy = { version = "0.15", default-features = false }
 thiserror = "2"
 
 [patch.crates-io]
@@ -64,7 +58,7 @@ debug = false
 codegen-units = 8
 
 [profile.release]
-opt-level = "s"
+opt-level = 3
 lto = "thin"
 codegen-units = 4
 strip = "symbols"

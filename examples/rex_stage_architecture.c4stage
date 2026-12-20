@@ -1,0 +1,167 @@
+workspace "Visioner — GPU C4, Deep Learning & Code-Spec Engine (C1-C4)" [mode: c4] {
+  notes "## Mental Model\nVisioner compiles declarative .vision / .c4stage text into a single GPU-rendered C1–C4 architecture scene powered by Rune (Metal / Vulkan / DX12) with zero HTML/Electron overhead.\n\n## Three Workflows\n- /vis (C4 Architect): rapid live client workshops with existing vs proposed cards.\n- /vis-learn (Deep Learn): scannable cards plus expandable Deep-Dive notes (e) and guided packet flows.\n- /vis-build (Code Build): visioner spec extracts JSON/Markdown contracts and links source: file:start..end back into the diagram."
+  actor engineer "Software Engineer" "Explores C1-C4 architecture and steps through concept animations"
+  actor agent "AI Coding Agent (agy / OpenCode)" "Authors .vision models, extracts specs, and co-drives live views" [accent: cyan]
+  external rex_mux "Rex Terminal Multiplexer" "Hosts visioner-dock / visioner-float panes and composites Kitty APC frames" [accent: violet]
+  external metal_gpu "macOS Metal GPU (wgpu)" "Rasters vector shapes, SDF text, and 120Hz native surfaces" [accent: emerald]
+
+  system engine "Visioner GPU Engine" {
+    description "Native Rust C4 compiler, Sugiyama layout engine, portal choreographer, and GPU Kitty presenter"
+
+    container cli "CLI & Live Companion" "Parses CLI flags, manages Rex splits, IPC socket, and 30 FPS terminal loop" [kind: service, tech: "crates/rex-stage-cli", accent: cyan] {
+      component bridge "Rex Split Bridge" "Opens or reuses stage-dock panes via rex CLI without duplicates" [tech: "rex_bridge.rs", source: "crates/rex-stage-cli/src/rex_bridge.rs:18..75", accent: cyan]
+      component ipc "Unix IPC & Live Status" "Receives drill/flow commands and publishes live status.json for agents" [tech: "ipc.rs", source: "crates/rex-stage-cli/src/ipc.rs:10..55", accent: indigo]
+      component term_loop "Terminal Event Loop" "Coalesces mouse/key bursts, paces 30 FPS motion, drops to 0% CPU idle" [tech: "terminal_ui.rs", source: "crates/rex-stage-cli/src/terminal_ui.rs:47..115", accent: emerald]
+    }
+
+    container compiler "C4 DSL & Sugiyama Layout" "Compiles forgiving .c4stage text, rolls up C1-C3 scopes, and routes Bezier edges" [kind: service, tech: "c4-dsl + c4-model + c4-layout", accent: blue] {
+      component parser "Forgiving DSL Parser" "Parses shorthand C4 blocks, nested relative links, and flow steps" [tech: "parser.rs", source: "crates/c4-dsl/src/parser.rs:1..75", accent: blue]
+      component projection "Hierarchical Scope Rollup" "Projects C1/C2/C3 boundaries and aggregates deep child relationships" [tech: "projection.rs", source: "crates/c4-model/src/projection.rs:1..75", accent: cyan]
+      component sugiyama "Sugiyama & Bezier Router" "Computes acyclic ranks, skrifa card sizes, and separated reciprocal curves" [tech: "sugiyama.rs", source: "crates/c4-layout/src/sugiyama.rs:103..160", accent: amber]
+    }
+
+    container choreo "Portal & Flow Choreographer" "Drives inset-aware spring camera, portal dives, and Step Focus timelines" [kind: service, tech: "crates/c4-portal-choreography", accent: violet] {
+      component camera "Inset-Aware Spring Camera" "Fits world bounds inside unobstructed canvas rect between HUD bars" [tech: "camera.rs", source: "crates/c4-portal-choreography/src/camera.rs:87..125", accent: violet]
+      component portal "Portal Morph State" "Interpolates boundary expansion and child reveal during C1-C3 dives" [tech: "portal.rs", source: "crates/c4-portal-choreography/src/portal.rs:1..70", accent: indigo]
+      component director "Step Focus Flow Director" "Plays 1.65s sequential packets, lands callouts at rest, optional Auto" [tech: "flow_director.rs", source: "crates/c4-portal-choreography/src/flow_director.rs:157..225", accent: emerald]
+    }
+
+    container presenter "Rune GPU View & Kitty Streamer" "Renders IcePanel cards/HUD via Rune and streams synchronized Kitty frames" [kind: service, tech: "c4-rune-view + kitty-shm-presenter", accent: emerald] {
+      component scene_view "IcePanel Cards & Scene" "Builds vector canvas, two-pass edge labels, and clickable dive pills" [tech: "c4-rune-view/lib.rs", source: "crates/c4-rune-view/src/lib.rs:174..250", accent: emerald]
+      component hud "Docked Story & Scrubber HUD" "Renders responsive Top Bar, Entity Inspector, and Step Focus Scrubber" [tech: "hud.rs", source: "crates/c4-rune-view/src/hud.rs:242..337", accent: cyan]
+      component kitty_pingpong "Atomic Ping-Pong Kitty Streamer" "Streams level-1 zlib textures 9001<->9002 inside DEC ?2026h/?2026l" [tech: "tile_differ.rs", source: "crates/kitty-shm-presenter/src/tile_differ.rs:75..140", accent: violet]
+    }
+  }
+
+  engineer -> engine.cli.term_loop "Click / Keys / Zoom" [protocol: "SGR Mouse"]
+  agent -> engine.cli.bridge "open / check" [protocol: "CLI"]
+  agent -> engine.cli.ipc "status / drill" [protocol: "Unix Sock"]
+  engine.cli.bridge -> rex_mux "Open visioner-dock" [protocol: "rex CLI"]
+  engine.cli.ipc -> engine.cli.term_loop "IpcCommand"
+  engine.cli.term_loop -> engine.compiler.parser "Load .vision"
+  engine.compiler.parser -> engine.compiler.projection "WorkspaceModel"
+  engine.compiler.projection -> engine.compiler.sugiyama "ScopeGraph"
+  engine.cli.term_loop -> engine.choreo.director "Input / Clock dt"
+  engine.compiler.sugiyama -> engine.choreo.director "ScopeLayout"
+  engine.choreo.director -> engine.choreo.camera "Fit insets"
+  engine.choreo.director -> engine.choreo.portal "Dive morph"
+  engine.choreo.director -> engine.presenter.scene_view "SceneSnapshot"
+  engine.presenter.scene_view -> engine.presenter.hud "Compose HUD"
+  engine.presenter.hud -> metal_gpu "Offscreen render" [protocol: "Metal"]
+  metal_gpu -> engine.presenter.kitty_pingpong "RGBA readback"
+  engine.presenter.kitty_pingpong -> rex_mux "Sync Kitty APC" [protocol: "PTY"]
+
+  flow agent_viz_loop "1. Agent /vis Loop" {
+    step "1. AI Agent Authors & Validates Declarative .vision" {
+      explain "Instead of writing brittle SVG/JSON coordinates, the agent writes ~120 lines of plain .vision text and validates it with visioner check --json."
+      inspect "Agent Authoring" {
+        format: "Declarative .vision / .c4stage (~1k tokens)"
+        validation: "visioner check --json -> ok: true"
+        coordinates_written: "0 (100% auto-laid out)"
+      }
+      level root
+      focus agent, engine
+      send agent -> engine "visioner check + open --split right"
+      mutate engine [badge: "VALIDATED", accent: cyan]
+    }
+
+    step "2. Engine Opens Live Split & Renders on Metal GPU" {
+      explain "Visioner opens (or hot-reloads) a single visioner-dock split in Rex, renders vector cards & SDF text on macOS Metal, and streams one atomic Kitty texture—then drops to 0.0% idle CPU."
+      inspect "Live Render Budget" {
+        idle_cpu: "0.0% (event-driven sleep)"
+        memory_rss: "~46 MB native Rust + Metal"
+        frame_sync: "DEC ?2026h ping-pong swap"
+      }
+      level root
+      focus engine, metal_gpu, rex_mux
+      send engine -> metal_gpu "Rasterize C4 scene (wgpu)"
+      send engine -> rex_mux "Atomic Kitty APC frame"
+      mutate rex_mux [badge: "CRISP HIDPI", accent: emerald]
+    }
+
+    step "3. Engineer Explores C1-C4 & Agent Reads Live Status" {
+      explain "The engineer clicks Zoom in ⤵ to dive C1->C2->C3, opens </> Code drawers, or steps through animations—while the agent can query rex-stage status --json to see the exact focus."
+      inspect "Bidirectional Sync" {
+        user_action: "Click Zoom in ⤵ or Next ▶"
+        agent_read: "rex-stage status --json"
+        agent_drive: "rex-stage drill / flow step"
+      }
+      level root
+      focus engineer, engine, agent
+      send engineer -> engine "Click Zoom in ⤵ / Next ▶"
+      send engine -> agent "status.json (scope + step)"
+      mutate engineer [badge: "C1-C4 EXPLORE", accent: violet]
+    }
+  }
+
+  flow engine_pipeline "2. Engine Pipeline" {
+    step "1. CLI Loads .c4stage & Compiles C4 Layout" {
+      explain "CLI & Live Companion loads the file into C4 DSL & Sugiyama Layout, which parses nested blocks, projects the active scope, measures fonts via skrifa, and routes curved edges."
+      inspect "Compile & Layout" {
+        parser: "c4-dsl (forgiving syntax)"
+        layout: "Sugiyama ranks + ±38px Bezier bow"
+      }
+      drill_into engine
+      focus agent, engine.cli, engine.compiler
+      send agent -> engine.cli "Load .c4stage via IPC"
+      send engine.cli -> engine.compiler "Parse, rollup & layout"
+      mutate engine.compiler [badge: "LAYOUT READY", accent: blue]
+    }
+
+    step "2. Choreographer Computes Camera & Step State" {
+      explain "Portal & Flow Choreographer combines the ScopeLayout with user inputs and flow timing, keeping top/bottom HUD insets clear and landing sequential packets calmly."
+      inspect "Choreography" {
+        camera: "Inset-aware spring pose"
+        mode: "Step Focus (0.0% idle CPU)"
+      }
+      drill_into engine
+      focus engine.compiler, engine.choreo, engine.presenter
+      send engine.compiler -> engine.choreo "ScopeLayout rects & curves"
+      mutate engine.choreo [badge: "SNAPSHOT", accent: violet]
+      send engine.choreo -> engine.presenter "RenderSceneSnapshot"
+    }
+
+    step "3. Rune GPU Renders & Streams Atomic Kitty Frame" {
+      explain "Rune GPU View rasterizes cards and HUD on macOS Metal, hashes the RGBA buffer in 8-byte chunks, and swaps ping-pong Kitty textures 9001<->9002 inside ?2026h/?2026l."
+      inspect "Present & Rest" {
+        render_api: "wgpu Metal headless offscreen"
+        kitty_swap: "9001 <-> 9002 (?2026h/?2026l)"
+        idle_after_settle: "0.0% CPU, ~46 MB RSS"
+      }
+      drill_into engine
+      focus engine.presenter, metal_gpu, rex_mux
+      send engine.presenter -> metal_gpu "Render offscreen RGBA"
+      send engine.presenter -> rex_mux "Present synchronized frame"
+      mutate engine.presenter [badge: "0% IDLE CPU", accent: emerald]
+    }
+  }
+
+  flow kitty_swap_detail "3. Kitty Swap (C3)" {
+    step "1. Rune View & HUD Compose Offscreen Metal Frame" {
+      explain "Inside the Presenter container (C3), IcePanel Cards & Scene builds vector edges/cards, composes the keyed Top Bar & Bottom Dock HUD, and renders to Metal."
+      inspect "Scene Composition" {
+        edge_passes: "Background labels -> Cards -> Active labels"
+        hud_keys: "Stable keyed layers (zero jitter)"
+      }
+      drill_into engine.presenter
+      focus engine.choreo, engine.presenter.scene_view, engine.presenter.hud, metal_gpu
+      send engine.choreo -> engine.presenter.scene_view "RenderSceneSnapshot"
+      send engine.presenter.scene_view -> engine.presenter.hud "Attach Top Bar & Dock"
+      send engine.presenter.hud -> metal_gpu "Render offscreen texture"
+    }
+
+    step "2. Hash Check & Atomic Ping-Pong Texture Swap" {
+      explain "Atomic Ping-Pong Kitty Streamer hashes the RGBA frame in 8-byte chunks (skipping identical frames with 0 bytes), uploads to inactive ID 9002 inside ?2026h, places it at (1,1), then frees 9001 with d=I."
+      inspect "Synchronized Swap" {
+        duplicate_frame: "fast_hash64 match -> 0 bytes"
+        upload_target: "Inactive texture 9002 (level-1 zlib)"
+        cleanup: "a=d,d=I,i=9001 AFTER placement"
+      }
+      drill_into engine.presenter
+      focus metal_gpu, engine.presenter.kitty_pingpong, rex_mux
+      send metal_gpu -> engine.presenter.kitty_pingpong "Readback RGBA buffer"
+      send engine.presenter.kitty_pingpong -> rex_mux "?2026h upload 9002 -> place -> free 9001 ?2026l"
+      mutate engine.presenter.kitty_pingpong [badge: "ZERO TEAR", accent: violet]
+    }
+  }
+}

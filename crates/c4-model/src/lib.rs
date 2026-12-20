@@ -1,17 +1,19 @@
 pub mod entity;
 pub mod flow;
 pub mod projection;
+pub mod stress_fixture;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 pub use entity::{
-    AccentTone, C4Entity, CanonicalRelationship, EntityKind, EntityLevel, EntityPath,
-    EntityPathError, SourceLocation,
+    AccentTone, C4Entity, CanonicalRelationship, EntityKind, EntityLevel, EntityLifecycleStatus,
+    EntityPath, EntityPathError, SourceLocation, WorkspacePurpose,
 };
 pub use flow::{FlowDefinition, FlowOperation, FlowStep, InspectGroup};
 pub use projection::{ProjectedRelationship, ProjectedScopeGraph, project_scope};
+pub use stress_fixture::build_worst_case_workspace;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScopeQueryResult {
@@ -26,6 +28,10 @@ pub struct ScopeQueryResult {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct C4WorkspaceModel {
     pub title: String,
+    #[serde(default)]
+    pub purpose: WorkspacePurpose,
+    #[serde(default)]
+    pub notes: Option<String>,
     entities: BTreeMap<EntityPath, C4Entity>,
     entity_order: Vec<EntityPath>,
     relationships: Vec<CanonicalRelationship>,
@@ -36,6 +42,8 @@ impl C4WorkspaceModel {
     pub fn new(title: impl Into<String>) -> Self {
         Self {
             title: title.into(),
+            purpose: WorkspacePurpose::Architect,
+            notes: None,
             entities: BTreeMap::new(),
             entity_order: Vec::new(),
             relationships: Vec::new(),
@@ -71,6 +79,12 @@ impl C4WorkspaceModel {
                 }
                 if child.accent.is_some() {
                     existing.accent = child.accent;
+                }
+                if child.status != EntityLifecycleStatus::Existing {
+                    existing.status = child.status;
+                }
+                if child.notes.is_some() {
+                    existing.notes = child.notes;
                 }
                 for tag in child.tags {
                     if !existing.tags.contains(&tag) {
@@ -143,6 +157,30 @@ impl C4WorkspaceModel {
 
     pub fn flow(&self, id: &str) -> Option<&FlowDefinition> {
         self.flows.iter().find(|f| f.id == id)
+    }
+
+    pub fn runtime_badge_entities(&self) -> BTreeSet<EntityPath> {
+        let mut set = BTreeSet::new();
+        for entity in self.entities.values() {
+            if entity.initial_badge.is_some() {
+                set.insert(entity.path.clone());
+            }
+        }
+        for flow in &self.flows {
+            for step in &flow.steps {
+                for op in &step.operations {
+                    if let FlowOperation::MutateNode {
+                        target,
+                        badge: Some(_),
+                        ..
+                    } = op
+                    {
+                        set.insert(target.clone());
+                    }
+                }
+            }
+        }
+        set
     }
 
     pub fn project_scope(&self, boundary: Option<&EntityPath>) -> ProjectedScopeGraph {
@@ -306,5 +344,58 @@ mod tests {
             .collect();
         assert_eq!(neighbor_ids, vec!["payments.api"]);
         assert_eq!(c3.relationships.len(), 2);
+    }
+
+    #[test]
+    fn runtime_badge_entities_collects_static_and_flow_mutated_badges() {
+        let mut ws = sample_checkout_workspace();
+        ws.entity_mut(&EntityPath::parse("stripe").unwrap())
+            .unwrap()
+            .initial_badge = Some("READY".to_string());
+        let mut step = FlowStep::new("Score");
+        step.operations.push(FlowOperation::MutateNode {
+            target: EntityPath::parse("payments.risk.ml_scorer").unwrap(),
+            badge: Some("0.04 ALLOW".to_string()),
+            accent: Some(AccentTone::Emerald),
+        });
+        ws.add_flow(FlowDefinition {
+            id: "f1".to_string(),
+            title: "Flow".to_string(),
+            steps: vec![step],
+        });
+
+        let badges = ws.runtime_badge_entities();
+        assert!(badges.contains(&EntityPath::parse("stripe").unwrap()));
+        assert!(badges.contains(&EntityPath::parse("payments.risk.ml_scorer").unwrap()));
+        assert!(!badges.contains(&EntityPath::parse("customer").unwrap()));
+    }
+
+    #[test]
+    fn c4_projection_rejects_undeclared_descendants_and_enclosing_ancestors() {
+        let mut ws = sample_checkout_workspace();
+        ws.add_relationship(CanonicalRelationship {
+            id: "ghost_internal".to_string(),
+            from: EntityPath::parse("payments.risk.velocity").unwrap(),
+            to: EntityPath::parse("payments.risk.undeclared_ghost").unwrap(),
+            label: "Ghost".to_string(),
+            protocol: None,
+        });
+        ws.add_relationship(CanonicalRelationship {
+            id: "ancestor_self".to_string(),
+            from: EntityPath::parse("payments.risk.velocity").unwrap(),
+            to: EntityPath::parse("payments").unwrap(),
+            label: "Parent".to_string(),
+            protocol: None,
+        });
+
+        let risk = EntityPath::parse("payments.risk").unwrap();
+        let projected = ws.project_scope(Some(&risk));
+        assert!(
+            projected
+                .external_context_neighbors
+                .iter()
+                .all(|n| n.path.as_str() != "payments"),
+            "enclosing parent system must never project as an external neighbor of its own container"
+        );
     }
 }

@@ -1,0 +1,171 @@
+workspace "OAuth 2.0 — Device Authorization Grant (RFC 8628 CLI & TV)" {
+  actor developer "Developer (Phone / Laptop)" "Runs headless CLI over SSH and approves login in a trusted browser"
+
+  system cli_tool "Headless CLI (Remote SSH)" {
+    description "Browserless terminal binary with no local redirect port"
+
+    container terminal_prompt "Terminal Prompt & QR" "Displays https://auth.example/activate and short code WDJB-MJHT" [tech: "TTY / ANSI QR", accent: indigo]
+    container poller "Device Grant Poller" "Requests device_code and polls POST /token with RFC 8628 backoff" [tech: "Node.js CLI Runtime", source: "examples/sample_src/oauth2_device_flow.js:17..44", accent: cyan] {
+      component device_requester "Device Code Initiator" "Starts device flow via POST /device_authorization" [tech: "POST /device_authorization", source: "examples/sample_src/oauth2_device_flow.js:3..10", accent: indigo]
+      component adaptive_poll "RFC 8628 Polling Loop" "Handles authorization_pending, slow_down (+5s), and keychain save" [tech: "pollUntilDeviceApproved()", source: "examples/sample_src/oauth2_device_flow.js:33..44", accent: cyan] {
+        concept poll_req "postDeviceGrantPoll(deviceCode)" "POSTs urn:ietf:params:oauth:grant-type:device_code" [tech: "Node.js fetch()", source: "examples/sample_src/oauth2_device_flow.js:17..25", accent: cyan]
+        concept backoff_rule "nextRfc8628PollDelaySeconds(err)" "Keeps 5s interval on pending or adds +5s on slow_down" [tech: "RFC 8628 Backoff", source: "examples/sample_src/oauth2_device_flow.js:27..31", accent: amber]
+        concept save_creds "saveCliCredentials(access, rt)" "Stores minted Bearer JWT & refresh token in OS keychain" [tech: "OS Keychain", source: "examples/sample_src/oauth2_device_flow.js:38..41", accent: emerald]
+      }
+    }
+  }
+
+  system auth_server "Authorization Server" {
+    description "Pairs high-entropy device_code with human-readable user_code across devices"
+
+    container device_ep "POST /device_authorization" "Mints paired device_code + 8-char user_code (TTL 10m)" [tech: "issueDeviceAuthorizationPair()", source: "examples/sample_src/oauth2_device_flow.js:3..15", accent: indigo]
+    container activate_web "GET & POST /activate" "Browser page where logged-in user enters WDJB-MJHT and approves scopes" [tech: "Browser Consent UI", accent: violet]
+    container device_redis "Pending Device Store" "Maps user_code <-> device_code state: PENDING | APPROVED (TTL 600s)" [kind: cache, tech: "Redis 7 Ephemeral", accent: amber]
+    container token_ep "POST /token (Device Grant)" "Returns authorization_pending until APPROVED, then burns grant & mints JWT" [tech: "RFC 8628 Token Endpoint", accent: emerald]
+  }
+
+  external cloud_api "Cloud Control Plane API" "Protected API accepting CLI Bearer Access Tokens" [accent: emerald]
+
+  developer -> cli_tool.terminal_prompt "Run 'cli auth login'" [protocol: "SSH TTY"]
+  cli_tool.terminal_prompt -> cli_tool.poller.device_requester "Start device flow"
+  cli_tool.poller.device_requester -> auth_server.device_ep "POST /device_authorization" [protocol: "HTTPS"]
+  auth_server.device_ep -> auth_server.device_redis "SET PENDING (600s)" [protocol: "RESP3"]
+  auth_server.device_ep -> cli_tool.terminal_prompt "user_code: WDJB-MJHT" [protocol: "JSON"]
+  developer -> auth_server.activate_web "Enter WDJB-MJHT + Approve" [protocol: "HTTPS"]
+  auth_server.activate_web -> auth_server.device_redis "Mark APPROVED (usr_42)" [protocol: "RESP3"]
+  cli_tool.poller.device_requester -> cli_tool.poller.adaptive_poll.poll_req "Hand off device_code"
+  cli_tool.poller.adaptive_poll.poll_req -> auth_server.token_ep "Poll POST /token (5s)" [protocol: "HTTPS"]
+  auth_server.token_ep -> auth_server.device_redis "Read / consume grant" [protocol: "RESP3"]
+  cli_tool.poller.adaptive_poll.poll_req -> cli_tool.poller.adaptive_poll.backoff_rule "400 pending / slow_down"
+  cli_tool.poller.adaptive_poll.backoff_rule -> cli_tool.poller.adaptive_poll.save_creds "200 OK { access_token }"
+  auth_server.token_ep -> cloud_api "Publish JWKS keys" [protocol: "HTTPS"]
+  cli_tool.poller.adaptive_poll.save_creds -> cloud_api "GET /v1/clusters (Bearer)" [protocol: "HTTPS"]
+
+  flow device_login_walkthrough "1. CLI Device Login (C1 -> C4 Walkthrough)" {
+    step "1. Headless CLI Requests Device & User Code Pair (C1)" {
+      explain "When a CLI runs on a remote SSH host or Smart TV without a local browser, it calls POST /device_authorization to obtain a secret device_code (for polling) and a short user_code (WDJB-MJHT) to display in the terminal."
+      inspect "Device Authorization Response" {
+        user_code: "WDJB-MJHT (shown to human)"
+        device_code: "dc_98xK2... (kept in CLI memory)"
+        verification_uri: "https://auth.example/activate"
+        interval: "5s (TTL 600s)"
+      }
+      level root
+      focus developer, cli_tool, auth_server
+      send developer -> cli_tool "$ cli auth login"
+      send cli_tool -> auth_server "POST /device_authorization"
+      mutate cli_tool [badge: "CODE: WDJB-MJHT", accent: indigo]
+    }
+
+    step "2. Inside Auth Server: Pairing user_code <-> device_code (C1 -> C2)" {
+      explain "Authorization Server writes two linked 10-minute Redis keys mapping WDJB-MJHT to device_code in PENDING state so the human's phone/laptop browser can later authorize the remote terminal."
+      inspect "Pending Redis State" {
+        key_1: "device:user:WDJB-MJHT -> dc_98xK2..."
+        key_2: "device:code:dc_98xK2... -> { status: PENDING }"
+        ttl: "600 seconds"
+      }
+      drill_into auth_server
+      focus cli_tool, auth_server.device_ep, auth_server.device_redis
+      send cli_tool -> auth_server.device_ep "POST /device_authorization (client_id, scope)"
+      send auth_server.device_ep -> auth_server.device_redis "SET device:user:WDJB-MJHT -> PENDING"
+      mutate auth_server.device_redis [badge: "PENDING (600s)", accent: amber]
+    }
+
+    step "3. CLI Polls While Pending -> 400 authorization_pending (C2)" {
+      explain "While waiting for the developer to open their browser, the CLI polls POST /token every 5 seconds. Until approved, Authorization Server cleanly responds with 400 authorization_pending."
+      inspect "Pending Poll Response" {
+        grant_type: "urn:ietf:params:oauth:grant-type:device_code"
+        http_status: "400 Bad Request"
+        error: "authorization_pending (keep polling at 5s)"
+      }
+      drill_into auth_server
+      focus cli_tool, auth_server.token_ep, auth_server.device_redis
+      send cli_tool -> auth_server.token_ep "POST /token (device_code=dc_98xK2...)"
+      send auth_server.token_ep -> auth_server.device_redis "GET device:code:dc_98xK2... -> PENDING"
+      mutate auth_server.token_ep [badge: "authorization_pending", accent: amber]
+    }
+
+    step "4. Dive Into C4 Node.js Code: Adaptive Polling Loop (C2 -> C4)" {
+      explain "Drilling into RFC 8628 Polling Loop reaches C4 Code: three minimal Node.js functions in oauth2_device_flow.js handling polling, backoff, and OS keychain storage. Click </> Code (or press c) on any card."
+      inspect "Node.js C4 Code (oauth2_device_flow.js)" {
+        file: "examples/sample_src/oauth2_device_flow.js"
+        poll_fn: "postDeviceGrantPoll(tokenEndpoint, clientId, code)"
+        backoff_fn: "nextRfc8628PollDelaySeconds(error, interval)"
+      }
+      drill_into cli_tool.poller.adaptive_poll
+      focus cli_tool.poller.adaptive_poll.poll_req, cli_tool.poller.adaptive_poll.backoff_rule, cli_tool.poller.adaptive_poll.save_creds, auth_server
+      send cli_tool.poller.adaptive_poll.poll_req -> auth_server "POST /token (device_code)"
+      send cli_tool.poller.adaptive_poll.poll_req -> cli_tool.poller.adaptive_poll.backoff_rule "error: authorization_pending -> sleep 5s"
+      mutate cli_tool.poller.adaptive_poll.backoff_rule [badge: "SLEEP 5s", accent: amber]
+    }
+
+    step "5. Developer Enters WDJB-MJHT on Phone/Laptop & Approves (C4 -> C2)" {
+      explain "On a separate device with a real browser and Passkey/MFA, the developer visits https://auth.example/activate, types WDJB-MJHT, verifies the CLI scopes, and clicks Approve—flipping Redis to APPROVED."
+      inspect "Out-of-Band Browser Approval" {
+        entered_code: "WDJB-MJHT"
+        authenticated_user: "usr_42 (Passkey + MFA)"
+        redis_transition: "PENDING -> APPROVED (sub: usr_42)"
+      }
+      drill_into auth_server
+      focus developer, auth_server.activate_web, auth_server.device_redis
+      send developer -> auth_server.activate_web "POST /activate (code=WDJB-MJHT, approve=true)"
+      send auth_server.activate_web -> auth_server.device_redis "SET status=APPROVED, sub=usr_42"
+      mutate auth_server.device_redis [badge: "APPROVED (usr_42)", accent: emerald]
+    }
+
+    step "6. Next Poll Consumes Grant & Calls Cloud API (C2 -> C1)" {
+      explain "On the very next 5-second poll, POST /token atomically burns the APPROVED device grant, returns access_token + refresh_token to the remote CLI, and the CLI calls Cloud Control Plane API."
+      inspect "Authenticated CLI Session" {
+        token_response: "200 OK { access_token, refresh_token }"
+        keychain_status: "SAVED (OS Keychain)"
+        api_call: "GET /v1/clusters -> 200 OK"
+      }
+      ascend_to root
+      focus cli_tool, auth_server, cloud_api
+      send cli_tool -> auth_server "POST /token -> 200 OK { JWT + RT }"
+      send cli_tool -> cloud_api "GET /v1/clusters (Bearer JWT)"
+      mutate cli_tool [badge: "LOGGED IN", accent: emerald]
+      mutate cloud_api [badge: "200 OK", accent: emerald]
+    }
+  }
+
+  flow slow_down_guardrail "2. Polling Backoff: slow_down (+5s Penalty)" {
+    step "1. Aggressive Client Polls Too Fast -> 400 slow_down" {
+      explain "If a buggy CLI polls faster than the mandated 5-second interval, RFC 8628 requires Authorization Server to return 400 slow_down to protect token infrastructure."
+      inspect "Rate-Limit Signal" {
+        actual_poll_gap: "1.2s (< 5s minimum)"
+        error: "slow_down"
+        rfc8628_rule: "Client MUST add +5s to interval (5s -> 10s)"
+      }
+      drill_into auth_server
+      focus cli_tool, auth_server.token_ep
+      send cli_tool -> auth_server.token_ep "Rapid POST /token (1.2s gap)"
+      mutate auth_server.token_ep [badge: "400 slow_down", accent: rose]
+    }
+
+    step "2. C4 Node.js Backoff Function Adds +5s Penalty" {
+      explain "nextRfc8628PollDelaySeconds() inspects payload.error === 'slow_down' and increases intervalSeconds from 5s to 10s for all subsequent iterations."
+      inspect "Backoff Calculation" {
+        previous_interval: "5s"
+        next_interval: "10s (currentIntervalSeconds + 5)"
+      }
+      drill_into cli_tool.poller.adaptive_poll
+      focus cli_tool.poller.adaptive_poll.poll_req, cli_tool.poller.adaptive_poll.backoff_rule
+      send cli_tool.poller.adaptive_poll.poll_req -> cli_tool.poller.adaptive_poll.backoff_rule "error: slow_down"
+      mutate cli_tool.poller.adaptive_poll.backoff_rule [badge: "INTERVAL 10s", accent: amber]
+    }
+
+    step "3. Grant Approved -> Clean 200 OK & Keychain Save" {
+      explain "Once the developer approves WDJB-MJHT, the next 10-second poll returns 200 OK and saveCliCredentials() persists the credentials cleanly."
+      inspect "Credentials Persisted" {
+        status: "200 OK"
+        storage: "saveCliCredentials(access_token, refresh_token)"
+      }
+      drill_into cli_tool.poller.adaptive_poll
+      focus cli_tool.poller.adaptive_poll.backoff_rule, cli_tool.poller.adaptive_poll.save_creds, cloud_api
+      send cli_tool.poller.adaptive_poll.backoff_rule -> cli_tool.poller.adaptive_poll.save_creds "200 OK { access_token }"
+      send cli_tool.poller.adaptive_poll.save_creds -> cloud_api "Bearer JWT Ready"
+      mutate cli_tool.poller.adaptive_poll.save_creds [badge: "SAVED", accent: emerald]
+    }
+  }
+}

@@ -1,0 +1,237 @@
+workspace "OAuth 2.0 / 2.1 — Authorization Code + PKCE" [mode: learn] {
+  notes "## Mental Model\nOAuth 2.1 separates identity & consent from API access by splitting the protocol into two trust channels:\n- Front-Channel (Browser): untrusted redirect URLs carrying only a short-lived authorization code and a one-way SHA-256 hash (code_challenge).\n- Back-Channel (Direct TLS POST): trusted server-to-server or app-to-server call exchanging the code plus raw code_verifier for tokens.\n\n## Under the Hood\n- PKCE replaces static client secrets for SPAs, mobile apps, and CLIs by proving the caller at POST /token is the exact instance that started GET /authorize.\n- OAuth 2.1 removes the legacy Implicit Grant (response_type=token) because tokens in URL fragments leak via browser history, referrer headers, and extensions.\n\n## Trade-offs & Failure Modes\n- Short access-token TTL (5–15 min) minimizes blast radius without forcing constant logins when paired with rotating refresh tokens.\n- Never store raw access or refresh tokens in localStorage for browser apps; prefer BFF HTTP-only cookies or in-memory rotation."
+
+  actor user "Resource Owner (User)" "Owns protected data and approves scoped access without sharing password"
+  actor attacker "Intercepting Attacker" "Malicious app or observer sniffing front-channel redirect URLs" [accent: rose]
+
+  system client_app "Client Application" {
+    description "Third-party Web, Mobile, or CLI app requesting delegated API access"
+
+    container browser "Front-Channel (Browser)" "Handles /authorize redirect & callback URL" [tech: "System Browser / Redirect URI", accent: amber]
+    container backend "App Client / PKCE Engine" "Generates PKCE secret & exchanges code on back-channel" [tech: "Node.js Client", source: "examples/sample_src/oauth2_pkce.js:7..21", accent: cyan] {
+      component pkce "PKCE Pair Generator" "Creates 256-bit verifier and S256 redirect URL" [tech: "buildPkceAuthorizeUrl()", source: "examples/sample_src/oauth2_pkce.js:7..21", accent: cyan]
+      component session "Token Vault & Rotator" "Persists short-lived JWT and rotates refresh family" [tech: "rotateRefreshTokenFamily()", source: "examples/sample_src/oauth2_pkce.js:43..51", accent: emerald]
+    }
+  }
+
+  system auth_server "Authorization Server" {
+    description "Authenticates the user, captures consent, and issues/rotates tokens"
+    notes "## Mental Model\nThe Authorization Server is the single authority that touches user credentials and MFA. Neither Client App nor Resource Server ever handles the user's password.\n\n## Under the Hood\n- GET /authorize binds an opaque 60-second auth_code to code_challenge, redirect_uri, client_id, and approved scopes.\n- POST /token atomically deletes the code (Redis GETDEL), verifies S256(code_verifier) in constant time, and signs an EdDSA JWT using private keys whose public counterparts are published at /.well-known/jwks.json.\n\n## Trade-offs & Failure Modes\n- Stateless JWTs let Resource Servers validate requests with zero Auth Server round-trips, but revocation before expiry requires short TTLs or a compact denylist.\n- Refresh token reuse detection revokes the entire token family to contain silent token theft."
+
+    container authorize_ep "GET /authorize" "Front-channel login & scope consent screen" [tech: "OIDC / OAuth 2.1", accent: indigo]
+    container grant_db "Single-Use Code Store" "Stores auth_code + code_challenge (TTL 60s) and refresh families" [kind: database, tech: "Redis Ephemeral Grant", accent: amber]
+    container token_ep "POST /token" "Back-channel code exchange & refresh rotation" [tech: "Node.js Token Endpoint", source: "examples/sample_src/oauth2_pkce.js:23..51", accent: violet] {
+      component pkce_check "PKCE & Grant Verifier" "Atomically burns single-use code and checks S256 verifier" [tech: "exchangeAuthorizationCode()", source: "examples/sample_src/oauth2_pkce.js:35..41", accent: emerald] {
+        notes "## Mental Model\nPKCE turns a stolen authorization code into a useless token unless the attacker also possesses the high-entropy code_verifier held only in Client memory.\n\n## Under the Hood\n- Single-use burn: Redis GETDEL guarantees two concurrent POST /token requests can never both redeem the same auth_code.\n- Constant-time comparison: crypto.timingSafeEqual prevents timing side-channels when validating BASE64URL(SHA-256(code_verifier)) against the stored code_challenge.\n\n## Trade-offs & Failure Modes\n- Always burn the code BEFORE returning 400 invalid_grant on mismatch so an attacker cannot brute-force verifiers against a live grant."
+        concept consume_grant "consumeSingleUseAuthGrant(code)" "Atomically fetches & deletes 60s auth_code via Redis GETDEL" [tech: "Redis GETDEL", source: "examples/sample_src/oauth2_pkce.js:29..33", accent: amber]
+        concept hash_verifier "computeS256Challenge(verifier)" "Derives BASE64URL(SHA-256(code_verifier))" [tech: "node:crypto SHA-256", source: "examples/sample_src/oauth2_pkce.js:3..5", accent: cyan]
+        concept compare_challenge "verifyPkceTimingSafe(a, b)" "Constant-time challenge comparison rejecting stolen codes" [tech: "crypto.timingSafeEqual", source: "examples/sample_src/oauth2_pkce.js:23..27", accent: emerald]
+      }
+      component signer "Token & Refresh Minter" "Signs short-lived EdDSA JWT and rotates refresh families" [tech: "EdDSA JWT + Rotation", source: "examples/sample_src/oauth2_pkce.js:43..51", accent: violet]
+    }
+  }
+
+  system resource_api "Resource Server (API)" {
+    description "Protected API trusting short-lived Bearer Access Tokens"
+
+    container auth_mw "JWT & Scope Guard" "Verifies signature via cached JWKS public keys + checks aud & scope" [tech: "Stateless Bearer Auth", accent: emerald]
+    container data "Protected User Data" "Repos, profile, billing, or files" [kind: database, tech: "Domain Resources", accent: cyan]
+  }
+
+  user -> client_app.browser "Connect Account" [protocol: "UI"]
+  client_app.backend.pkce -> client_app.browser "Build /authorize URL"
+  client_app.browser -> auth_server.authorize_ep "Redirect /authorize" [protocol: "302"]
+  user -> auth_server.authorize_ep "Login & Consent" [protocol: "HTTPS"]
+  auth_server.authorize_ep -> auth_server.grant_db "Store code (60s)" [protocol: "RESP3"]
+  auth_server.authorize_ep -> client_app.browser "Callback ?code" [protocol: "302"]
+  client_app.browser -> client_app.backend.pkce "Pass auth code"
+  client_app.backend.pkce -> auth_server.token_ep.pkce_check.consume_grant "POST /token (PKCE)" [protocol: "HTTPS"]
+  attacker -> auth_server.token_ep.pkce_check.consume_grant "Replay stolen ?code" [protocol: "HTTPS"]
+  auth_server.token_ep.pkce_check.consume_grant -> auth_server.grant_db "GETDEL oauth:grant" [protocol: "RESP3"]
+  auth_server.token_ep.pkce_check.consume_grant -> auth_server.token_ep.pkce_check.hash_verifier "Loaded challenge"
+  auth_server.token_ep.pkce_check.hash_verifier -> auth_server.token_ep.pkce_check.compare_challenge "Derived S256 digest"
+  auth_server.token_ep.pkce_check.compare_challenge -> auth_server.token_ep.signer "PKCE verified"
+  auth_server.token_ep.signer -> client_app.backend.session "Issue JWT + RT" [protocol: "JSON"]
+  auth_server.token_ep.signer -> resource_api.auth_mw "Publish JWKS keys" [protocol: "HTTPS"]
+  client_app.backend.session -> resource_api.auth_mw "Bearer API Call" [protocol: "HTTPS"]
+  resource_api.auth_mw -> resource_api.data "Scoped query" [protocol: "SQL"]
+
+  flow oauth2_authorization "1. Auth Code + PKCE (C1 -> C4 Walkthrough)" {
+    step "1. Request Delegated Access (+ PKCE Hash)" {
+      explain "OAuth 2.1 grants scoped API access without ever giving Client App your password. Client App keeps a secret random code_verifier in memory and redirects your browser to Authorization Server with only its SHA-256 hash (code_challenge)."
+      notes "## Why Send Only the Hash?\n- The browser address bar, proxy logs, and custom URI schemes are observable by other local apps.\n- Sending code_challenge = BASE64URL(SHA-256(code_verifier)) commits the Client to a secret without exposing it.\n- The state parameter binds the redirect to the user's browser session to stop Login CSRF attacks."
+      inspect "Front-Channel Redirect" {
+        code_verifier: "dBjftJeZ4CVP... (stays secret in Client)"
+        code_challenge: "E9Melhoa2Owv... (SHA-256 hash in URL)"
+        state_csrf: "st_88a1f (prevents Login CSRF)"
+        requested_scope: "read:profile write:repos"
+      }
+      level root
+      focus user, client_app, auth_server
+      send user -> client_app "Click 'Connect Account'"
+      mutate client_app [badge: "verifier kept secret", accent: cyan]
+      send client_app -> auth_server "302 /authorize?code_challenge=E9Me..."
+    }
+
+    step "2. User Logs In Directly & Approves Scopes" {
+      explain "You authenticate directly on Authorization Server—Client App never sees your password or MFA factor. After consent, Authorization Server redirects back with a temporary 60-second single-use code."
+      inspect "Authorization Grant Issued" {
+        password_shared: "NEVER (entered only on Auth Server)"
+        auth_code: "ac_9f2c71 (single-use, TTL 60s)"
+        bound_challenge: "E9Melhoa2Owv... (S256)"
+      }
+      level root
+      focus user, auth_server, client_app
+      send user -> auth_server "Login + MFA + Approve Scopes"
+      mutate auth_server [badge: "code bound to E9Me...", accent: amber]
+      send auth_server -> client_app "302 /callback?code=ac_9f2c71"
+    }
+
+    step "3. Back-Channel Exchange Inside Auth Server (C1 -> C2)" {
+      explain "Over a direct TLS POST /token (never exposed in the browser URL), Client App sends auth_code + raw code_verifier. POST /token atomically consumes the Redis grant before minting tokens."
+      notes "## Atomic Consumption Prevents Race Conditions\n- Using separate GET then DEL in Redis opens a race window where two parallel requests can redeem the same code.\n- GETDEL makes consumption atomic in one round-trip.\n- If a second exchange attempt arrives for an already-consumed code, OAuth 2.1 recommends revoking any tokens previously issued from that code."
+      inspect "Back-Channel Token Exchange" {
+        endpoint: "POST /token (application/x-www-form-urlencoded)"
+        redis_cmd: "GETDEL oauth:grant:ac_9f2c71"
+        grant_state: "CONSUMED (cannot be replayed)"
+      }
+      drill_into auth_server
+      focus client_app, auth_server.token_ep, auth_server.grant_db
+      send client_app -> auth_server.token_ep "POST /token (code + raw verifier)"
+      send auth_server.token_ep -> auth_server.grant_db "GETDEL oauth:grant:ac_9f2c71"
+      mutate auth_server.grant_db [badge: "CONSUMED", accent: emerald]
+    }
+
+    step "4. Dive Into C4 Node.js Code: PKCE Verifier (C2 -> C4)" {
+      explain "Drilling into PKCE & Grant Verifier reaches C4 Code: three minimal Node.js functions in oauth2_pkce.js that burn the code, hash the verifier with SHA-256, and compare digests in constant time. Click </> Code (or press c) on any card."
+      notes "## C4 Implementation Checklist\n- Generate code_verifier with at least 32 cryptographically random bytes (43–128 URL-safe chars).\n- Reject plain code_challenge_method in OAuth 2.1; enforce S256 only.\n- Verify exact string equality on redirect_uri and client_id alongside timing-safe PKCE verification."
+      inspect "Node.js C4 Code (oauth2_pkce.js)" {
+        file: "examples/sample_src/oauth2_pkce.js"
+        hash: "createHash('sha256').update(v).digest('base64url')"
+        compare: "crypto.timingSafeEqual(derived, expected)"
+      }
+      drill_into auth_server.token_ep.pkce_check
+      focus auth_server.token_ep.pkce_check.consume_grant, auth_server.token_ep.pkce_check.hash_verifier, auth_server.token_ep.pkce_check.compare_challenge, auth_server.token_ep.signer
+      send auth_server.token_ep.pkce_check.consume_grant -> auth_server.token_ep.pkce_check.hash_verifier "challenge: E9Melhoa..."
+      send auth_server.token_ep.pkce_check.hash_verifier -> auth_server.token_ep.pkce_check.compare_challenge "S256(dBjft...) == E9Me..."
+      send auth_server.token_ep.pkce_check.compare_challenge -> auth_server.token_ep.signer "MATCH -> Mint JWT + RT"
+      mutate auth_server.token_ep.pkce_check.compare_challenge [badge: "TIMING-SAFE OK", accent: emerald]
+    }
+
+    step "5. Authorized API Call With Bearer Access Token (C4 -> C1)" {
+      explain "Client App calls Resource Server with Authorization: Bearer <access_token>. Resource Server verifies the EdDSA JWT signature locally against cached JWKS public keys—zero round-trips to Auth Server."
+      inspect "Protected Resource Access" {
+        header: "Authorization: Bearer eyJhbGciOiJFZERTQSJ9..."
+        signature: "JWKS kid=2026-k1 -> VALID"
+        scope_guard: "read:profile write:repos -> ALLOWED"
+      }
+      ascend_to root
+      focus client_app, auth_server, resource_api
+      send auth_server -> resource_api "Cached /.well-known/jwks.json"
+      send client_app -> resource_api "GET /v1/repos (Bearer JWT)"
+      mutate resource_api [badge: "JWKS + SCOPE OK", accent: emerald]
+    }
+
+    step "6. Silent Refresh When Short-Lived JWT Expires (C1)" {
+      explain "Access tokens expire in 15 minutes to limit blast radius. Client App trades refresh_token v1 on the back-channel for a fresh access_token + rotated refresh_token v2 without re-prompting the user."
+      inspect "Refresh Token Rotation" {
+        old_jwt: "EXPIRED (15m elapsed)"
+        refresh_token: "rt_v1_77b9 -> REVOKED, rotated to rt_v2_c410"
+        new_jwt: "Fresh EdDSA JWT (exp: +15m)"
+      }
+      level root
+      focus client_app, auth_server
+      send client_app -> auth_server "POST /token (grant_type=refresh_token, rt_v1)"
+      mutate auth_server [badge: "ROTATED rt_v1 -> rt_v2", accent: violet]
+      send auth_server -> client_app "200 OK { access_token, rt_v2_c410 }"
+      mutate client_app [badge: "SESSION REFRESHED", accent: emerald]
+    }
+  }
+
+  flow pkce_attack_defense "2. Attack Defense: Stolen Auth Code Blocked" {
+    step "1. GET /authorize Binds 60s Code to SHA-256 Challenge" {
+      explain "Inside Authorization Server, GET /authorize saves a 60-second ephemeral grant mapping ac_9f2c71 -> code_challenge in Redis before redirecting the browser."
+      inspect "Ephemeral Grant Record" {
+        redis_key: "oauth:grant:ac_9f2c71 (TTL 60s)"
+        stored_challenge: "E9Melhoa2Owv... (one-way SHA-256)"
+      }
+      drill_into auth_server
+      focus user, auth_server.authorize_ep, auth_server.grant_db
+      send user -> auth_server.authorize_ep "Login + MFA + Approve"
+      send auth_server.authorize_ep -> auth_server.grant_db "SET oauth:grant:ac_9f2c71 EX 60"
+      mutate auth_server.grant_db [badge: "CODE TTL 60s", accent: amber]
+    }
+
+    step "2. Attacker Sniffs ?code & Replays It -> 400 Rejected" {
+      explain "An attacker intercepts ?code=ac_9f2c71 from a custom mobile URI scheme or browser log. Without the raw code_verifier kept in Client memory, POST /token returns 400 invalid_grant."
+      inspect "Front-Channel Interception" {
+        stolen_code: "ac_9f2c71"
+        missing_secret: "code_verifier (never sent over browser URL)"
+        response: "400 Bad Request { error: invalid_grant }"
+      }
+      drill_into auth_server
+      focus attacker, client_app, auth_server.authorize_ep, auth_server.token_ep
+      send auth_server.authorize_ep -> client_app "302 /callback?code=ac_9f2c71 (sniffed!)"
+      mutate attacker [badge: "STOLE ac_9f2c71", accent: rose]
+      send attacker -> auth_server.token_ep "POST /token (code + forged verifier)"
+      mutate auth_server.token_ep [badge: "400 invalid_grant", accent: rose]
+    }
+
+    step "3. Inside C4 Code: timingSafeEqual Rejects Forged Verifier" {
+      explain "At the C4 Code level, computeS256Challenge(forged) produces a completely different digest; verifyPkceTimingSafe() rejects it in constant time and the single-use code is already burned."
+      inspect "PKCE Code Proof" {
+        forged_hash: "7xKp91mN... != E9Melhoa..."
+        timing_safe_eq: "false -> throw invalid_grant"
+      }
+      drill_into auth_server.token_ep.pkce_check
+      focus attacker, auth_server.token_ep.pkce_check.consume_grant, auth_server.token_ep.pkce_check.hash_verifier, auth_server.token_ep.pkce_check.compare_challenge
+      send attacker -> auth_server.token_ep.pkce_check.consume_grant "code=ac_9f2c71 + fake_verifier"
+      send auth_server.token_ep.pkce_check.consume_grant -> auth_server.token_ep.pkce_check.hash_verifier "Expected: E9Melhoa..."
+      send auth_server.token_ep.pkce_check.hash_verifier -> auth_server.token_ep.pkce_check.compare_challenge "Derived: 7xKp91mN..."
+      mutate auth_server.token_ep.pkce_check.compare_challenge [badge: "MISMATCH -> 400", accent: rose]
+    }
+  }
+
+  flow refresh_rotation_reuse "3. Refresh Rotation & Replay Family Revocation" {
+    step "1. Legitimate Client Rotates rt_v1 -> rt_v2" {
+      explain "Every refresh call marks the presented token consumed and mints a child token inside the same token family (fam_409)."
+      inspect "Normal Rotation" {
+        family_id: "fam_409"
+        rt_v1: "MARKED CONSUMED"
+        rt_v2: "ACTIVE (issued to Client App)"
+      }
+      level root
+      focus client_app, auth_server
+      send client_app -> auth_server "POST /token (refresh_token=rt_v1)"
+      send auth_server -> client_app "200 OK { access_token, refresh_token: rt_v2 }"
+      mutate auth_server [badge: "rt_v1 CONSUMED", accent: violet]
+    }
+
+    step "2. Attacker Replays Already-Consumed rt_v1" {
+      explain "If an attacker stole rt_v1 earlier and replays it after Client App rotated to rt_v2, rotateRefreshTokenFamily() immediately detects consumedAt != null."
+      inspect "Reuse Detection Triggered" {
+        presented_token: "rt_v1 (already consumed!)"
+        action: "tokenVault.revokeEntireFamily('fam_409')"
+        http_status: "400 invalid_grant"
+      }
+      level root
+      focus attacker, auth_server
+      mutate attacker [badge: "REPLAYS rt_v1", accent: rose]
+      send attacker -> auth_server "POST /token (stolen rt_v1)"
+      mutate auth_server [badge: "REUSE DETECTED!", accent: rose]
+    }
+
+    step "3. Entire Token Family Revoked (Force Clean Re-Login)" {
+      explain "Both the attacker's rt_v1 and the legitimate Client App's rt_v2 in fam_409 are invalidated in Redis, halting silent persistence and forcing fresh MFA login."
+      inspect "Family Containment" {
+        family_id: "fam_409 -> REVOKED"
+        active_refresh_tokens: "0"
+        next_step: "User re-authenticates via PKCE"
+      }
+      drill_into auth_server
+      focus auth_server.token_ep, auth_server.grant_db
+      send auth_server.token_ep -> auth_server.grant_db "DEL family:fam_409 (revoke all)"
+      mutate auth_server.grant_db [badge: "FAMILY REVOKED", accent: rose]
+    }
+  }
+}

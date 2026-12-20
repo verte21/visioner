@@ -17,7 +17,7 @@ pub fn upsert_entity_in_source(raw: &str, req: &UpsertEntityRequest<'_>) -> Stri
         "actor" | "external" | "system" | "container" | "component" | "state" | "buffer"
         | "concept" => req.kind,
         other => {
-            attrs.push(format!("kind: {other}"));
+            attrs.push(format!("kind: \"{}\"", escape_str(other)));
             match req.path.depth() {
                 1 => "system",
                 2 => "container",
@@ -44,7 +44,7 @@ pub fn upsert_entity_in_source(raw: &str, req: &UpsertEntityRequest<'_>) -> Stri
 
     if let Some(existing_span) = parsed.entity_spans.get(req.path) {
         let existing_slice = &raw[existing_span.start..existing_span.end];
-        if let Some(brace_pos) = existing_slice.find('{') {
+        if let Some(brace_pos) = find_unquoted_open_brace(existing_slice) {
             let mut out = String::with_capacity(raw.len() + declaration.len());
             out.push_str(&raw[..existing_span.start]);
             out.push_str(&declaration);
@@ -142,11 +142,12 @@ pub fn append_flow_step_in_source(raw: &str, req: &AppendFlowStepRequest<'_>) ->
         body_lines.push(format!("      ascend_to {target}"));
     }
     if let Some(send_expr) = req.send {
-        if let Some((route, payload)) = send_expr.split_once(':') {
+        if let Some((route, payload)) = split_unquoted_colon(send_expr) {
+            let clean_payload = payload.trim().trim_matches('"').trim_matches('\'');
             body_lines.push(format!(
                 "      send {} \"{}\"",
                 route.trim(),
-                escape_str(payload.trim())
+                escape_str(clean_payload)
             ));
         } else {
             body_lines.push(format!("      send {}", send_expr.trim()));
@@ -195,6 +196,48 @@ fn insert_before_workspace_close(raw: &str, close_offset: Option<usize>, snippet
         out.push_str(snippet);
         out
     }
+}
+
+fn find_unquoted_open_brace(slice: &str) -> Option<usize> {
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in slice.char_indices() {
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+        } else if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
+        } else if ch == '{' {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn split_unquoted_colon(raw: &str) -> Option<(&str, &str)> {
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in raw.char_indices() {
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+        } else if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
+        } else if ch == ':' {
+            return Some((&raw[..idx], &raw[idx + 1..]));
+        }
+    }
+    None
 }
 
 fn escape_str(raw: &str) -> String {
