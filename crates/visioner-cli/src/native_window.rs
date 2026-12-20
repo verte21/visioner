@@ -6,7 +6,6 @@ use std::time::Instant;
 
 use anyhow::Result;
 use c4_dsl::load_workspace_from_path;
-use c4_layout::Point;
 use c4_model::{C4WorkspaceModel, EntityPath, WorkspacePurpose};
 use c4_portal_choreography::DirectorCommand;
 use c4_rune_view::catalog_drawer::StageDeckKind;
@@ -499,19 +498,11 @@ fn handle_native_key(view: &mut StageViewState, ev: &KeyEvent, tx: &mut rune::Tx
                     true
                 }
                 "+" | "=" => {
-                    let center = Point::new(view.viewport.0 * 0.5, view.viewport.1 * 0.5);
-                    view.director.handle_command(DirectorCommand::ZoomAround {
-                        factor: 1.22,
-                        cursor_screen: center,
-                    });
+                    view.zoom_step_around_center(1.22);
                     true
                 }
                 "-" => {
-                    let center = Point::new(view.viewport.0 * 0.5, view.viewport.1 * 0.5);
-                    view.director.handle_command(DirectorCommand::ZoomAround {
-                        factor: 0.82,
-                        cursor_screen: center,
-                    });
+                    view.zoom_step_around_center(0.82);
                     true
                 }
                 "0" => {

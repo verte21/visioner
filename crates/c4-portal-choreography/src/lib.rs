@@ -537,4 +537,89 @@ mod tests {
         assert!(replaced.hovered_node.is_none());
         assert!(replaced.nodes.iter().all(|n| !n.is_dimmed));
     }
+
+    #[test]
+    fn continuous_zoom_out_with_selected_node_completes_ascend_without_cancelling_or_redrilling() {
+        let mut director = StageDirector::new(checkout_workspace(), (1280.0, 800.0));
+        let payments = EntityPath::parse("payments").unwrap();
+        let risk = EntityPath::parse("payments.risk").unwrap();
+        let scorer = EntityPath::parse("payments.risk.scorer").unwrap();
+        let api = EntityPath::parse("payments.api").unwrap();
+
+        director.handle_command(DirectorCommand::DrillInto(payments.clone()));
+        for _ in 0..45 {
+            director.advance_clock(1.0 / 60.0);
+        }
+        let c2_snap = director.snapshot();
+        let risk_node = c2_snap
+            .nodes
+            .iter()
+            .find(|n| !n.is_ghost && n.entity.path == risk)
+            .expect("payments.risk visible in payments scope");
+        let cursor_screen = c4_layout::Point::new(
+            risk_node.world_rect.center().x * c2_snap.camera_zoom + c2_snap.camera_pan.x,
+            risk_node.world_rect.center().y * c2_snap.camera_zoom + c2_snap.camera_pan.y,
+        );
+
+        director.handle_command(DirectorCommand::DrillInto(risk.clone()));
+        for _ in 0..60 {
+            director.advance_clock(1.0 / 60.0);
+        }
+        director.handle_command(DirectorCommand::SelectNode(Some(scorer)));
+        assert_eq!(director.active_scope(), Some(&risk));
+
+        let mut saw_ascending = false;
+        for _ in 0..18 {
+            director.handle_command(DirectorCommand::ZoomImmediateAround {
+                factor: 0.90,
+                cursor_screen,
+            });
+            let snap = director.advance_clock(1.0 / 60.0);
+            if snap.portal_phase == PortalTransitionPhase::Ascending {
+                saw_ascending = true;
+            }
+        }
+        assert!(saw_ascending, "zoom-out burst should trigger portal ascend");
+
+        director.handle_command(DirectorCommand::ZoomImmediateAround {
+            factor: 1.05,
+            cursor_screen,
+        });
+        let mid_snap = director.advance_clock(1.0 / 60.0);
+        assert_eq!(
+            mid_snap.portal_phase,
+            PortalTransitionPhase::Ascending,
+            "momentum and minor trackpad lift bounce must not cancel active ascend portal"
+        );
+
+        for _ in 0..45 {
+            director.advance_clock(1.0 / 60.0);
+        }
+        let settled_c2 = director.snapshot();
+        assert_eq!(settled_c2.portal_phase, PortalTransitionPhase::Idle);
+        assert_eq!(settled_c2.active_scope.as_ref(), Some(&payments));
+        assert!(
+            settled_c2.camera_zoom < 1.50,
+            "ascend should settle at parent overview zoom, got {}",
+            settled_c2.camera_zoom
+        );
+
+        for _ in 0..24 {
+            director.advance_clock(1.0 / 60.0);
+        }
+        director.handle_command(DirectorCommand::SelectNode(Some(api)));
+        for _ in 0..10 {
+            director.handle_command(DirectorCommand::ZoomAround {
+                factor: 0.82,
+                cursor_screen,
+            });
+            director.advance_clock(1.0 / 60.0);
+        }
+        for _ in 0..45 {
+            director.advance_clock(1.0 / 60.0);
+        }
+        let settled_root = director.snapshot();
+        assert_eq!(settled_root.portal_phase, PortalTransitionPhase::Idle);
+        assert!(settled_root.active_scope.is_none());
+    }
 }

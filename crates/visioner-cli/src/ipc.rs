@@ -162,7 +162,7 @@ pub const BUILTIN_COLLECTIONS: &[BuiltinCollectionSpec] = &[
         filenames: &[
             "postgres_mvcc.c4stage",
             "ai_agent_rag_platform.c4stage",
-            "rex_stage_architecture.c4stage",
+            "visioner_architecture.c4stage",
         ],
     },
 ];
@@ -884,26 +884,9 @@ fn preferences_file_path() -> PathBuf {
     state_root_dir().join("preferences.json")
 }
 
-fn legacy_preferences_file_path() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_STATE_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return PathBuf::from(xdg).join("rex-stage").join("preferences.json");
-    }
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_else(|_| "/tmp".to_string());
-    PathBuf::from(home)
-        .join(".local")
-        .join("state")
-        .join("rex-stage")
-        .join("preferences.json")
-}
-
 pub fn load_preferred_theme() -> StageThemeId {
-    let raw = fs::read_to_string(preferences_file_path())
-        .or_else(|_| fs::read_to_string(legacy_preferences_file_path()));
-    raw.ok()
+    fs::read_to_string(preferences_file_path())
+        .ok()
         .and_then(|raw| serde_json::from_str::<StagePreferences>(&raw).ok())
         .and_then(|prefs| StageThemeId::parse(&prefs.theme))
         .unwrap_or_default()

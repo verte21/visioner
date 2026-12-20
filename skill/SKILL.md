@@ -41,6 +41,7 @@ workspace "Solution or Concept Title" [mode: c4] {
   flow order_flow "1. Order Lifecycle" {
     step "1. Submit Order" {
       explain "Concise 1-2 sentence explanation displayed in the bottom story strip."
+      source "src/api.rs:12..48"
       notes "## Trade-offs & Failure Modes\n- Idempotency key prevents double charges on retries."
       inspect "Request" {
         idempotency_key: "idem_981"
@@ -76,10 +77,11 @@ workspace "Solution or Concept Title" [mode: c4] {
 
 ## Essential CLI Reference
 
+- **Fast structural repo scan (<50 ms, 0 LLM tokens)**: `visioner scan [repo] [--json] [--diff [rev]] [--emit-vision out.vision]`
 - **Validate**: `visioner check <file.vision> --json`
 - **Open / hot-reload in Rex right split**: `visioner open <file.vision> --purpose c4|learn|build --split right`
 - **Switch live viewer mode**: `visioner purpose c4|learn|build`
 - **Extract code-generation spec**: `visioner spec <file.vision> [entity_path] --json`
 - **Live viewer status**: `visioner status --json`
 - **Headless PNG verification**: `visioner verify <file.vision> --width 1280 --height 800 --snap /tmp/out.png`
-- **Viewer keys**: `/` or `g` Switcher (type to filter, `Tab` switches Project / Library), `m` Mode (`C4`/`Learn`/`Build`), `e` Deep Dive Notes, `f` Flows picker, `Enter` Dive / Code, `Backspace` Up, `c` Code drawer, `t` Themes, `w` 120 Hz Metal window.
+- **Viewer keys**: `/` or `g` Switcher (type to filter, `Tab` switches Project / Library), `m` Mode (`C4`/`Learn`/`Build`), `e` Deep Dive Notes, `f` Flows picker, `c` Docked Live Step-to-Code Panel (syncs automatically as you step `←`/`→`/`Space`), `Enter` Dive / Code, `Backspace` Up, `t` Themes, `w` 120 Hz Metal window.

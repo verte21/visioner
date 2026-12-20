@@ -124,6 +124,7 @@ pub struct AppendFlowStepRequest<'a> {
     pub flow_id: &'a str,
     pub step_title: &'a str,
     pub explain: Option<&'a str>,
+    pub source: Option<&'a str>,
     pub drill_into: Option<&'a str>,
     pub ascend_to: Option<&'a str>,
     pub send: Option<&'a str>,
@@ -134,6 +135,9 @@ pub fn append_flow_step_in_source(raw: &str, req: &AppendFlowStepRequest<'_>) ->
     let mut body_lines = Vec::new();
     if let Some(explain) = req.explain {
         body_lines.push(format!("      explain \"{}\"", escape_str(explain)));
+    }
+    if let Some(src) = req.source {
+        body_lines.push(format!("      source \"{}\"", escape_str(src)));
     }
     if let Some(target) = req.drill_into {
         body_lines.push(format!("      drill_into {target}"));

@@ -127,7 +127,7 @@ impl TerminalSessionGuard {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "rex-stage terminal UI requires an interactive TTY",
+                "visioner terminal UI requires an interactive TTY",
             ));
         }
         enable_raw_mode()?;

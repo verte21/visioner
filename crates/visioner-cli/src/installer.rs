@@ -32,8 +32,8 @@ pub const BUILTIN_EXAMPLE_FILES: &[(&str, &str)] = &[
         include_str!("../../../examples/ai_agent_rag_platform.c4stage"),
     ),
     (
-        "rex_stage_architecture.c4stage",
-        include_str!("../../../examples/rex_stage_architecture.c4stage"),
+        "visioner_architecture.c4stage",
+        include_str!("../../../examples/visioner_architecture.c4stage"),
     ),
     (
         "saas_event_platform.c4stage",
@@ -111,7 +111,7 @@ pub fn write_builtin_examples(overwrite: bool) -> Result<PathBuf> {
     Ok(examples_dir)
 }
 
-pub fn install_rex_stage() -> Result<()> {
+pub fn install_visioner() -> Result<()> {
     let home = env::var("HOME")
         .or_else(|_| env::var("USERPROFILE"))
         .unwrap_or_else(|_| ".".to_string());
@@ -142,21 +142,6 @@ pub fn install_rex_stage() -> Result<()> {
             let _ = fs::remove_file(&target_bin);
         }
         fs::rename(&staged_bin, &target_bin)?;
-    }
-
-    let legacy_bin = bin_dir.join(if cfg!(windows) {
-        "rex-stage.exe"
-    } else {
-        "rex-stage"
-    });
-    #[cfg(unix)]
-    {
-        let _ = fs::remove_file(&legacy_bin);
-        let _ = std::os::unix::fs::symlink("visioner", &legacy_bin);
-    }
-    #[cfg(windows)]
-    {
-        let _ = fs::copy(&target_bin, &legacy_bin);
     }
 
     let rex_dir = resolve_rex_config_dir();
@@ -199,15 +184,6 @@ pub fn install_rex_stage() -> Result<()> {
         fs::create_dir_all(&skill_dir)?;
         fs::write(skill_dir.join("SKILL.md"), SKILL_MD)?;
     }
-    let legacy_skill_dir = PathBuf::from(&home)
-        .join(".agents")
-        .join("skills")
-        .join("rex-stage");
-    if legacy_skill_dir.is_symlink() {
-        let _ = fs::remove_file(&legacy_skill_dir);
-    } else if legacy_skill_dir.is_dir() {
-        let _ = fs::remove_dir_all(&legacy_skill_dir);
-    }
 
     let examples_dir = write_builtin_examples(true)?;
 
@@ -222,24 +198,21 @@ pub fn install_rex_stage() -> Result<()> {
 
     println!("Installed visioner:");
     println!("  binary: {}", target_bin.display());
-    println!("  legacy alias: {}", legacy_bin.display());
     println!("  rex lua: {}", visioner_lua_path.display());
     println!("  agent skill: {}", skill_dir.join("SKILL.md").display());
     println!("  examples: {}", examples_dir.display());
     Ok(())
 }
 
-pub fn uninstall_rex_stage() -> Result<()> {
+pub fn uninstall_visioner() -> Result<()> {
     let home = env::var("HOME")
         .or_else(|_| env::var("USERPROFILE"))
         .unwrap_or_else(|_| ".".to_string());
 
     let rex_dir = resolve_rex_config_dir();
-    for lua_name in ["visioner.lua", "stage.lua"] {
-        let path = rex_dir.join(lua_name);
-        if path.exists() || path.is_symlink() {
-            let _ = fs::remove_file(&path);
-        }
+    let visioner_lua_path = rex_dir.join("visioner.lua");
+    if visioner_lua_path.exists() || visioner_lua_path.is_symlink() {
+        let _ = fs::remove_file(&visioner_lua_path);
     }
     let init_lua = rex_dir.join("init.lua");
     if let Ok(existing) = fs::read_to_string(&init_lua) {
@@ -248,8 +221,6 @@ pub fn uninstall_rex_stage() -> Result<()> {
             .filter(|line| {
                 !line.contains("require(\"visioner\")")
                     && !line.contains("require('visioner')")
-                    && !line.contains("require(\"stage\")")
-                    && !line.contains("require('stage')")
             })
             .collect();
         let mut out = filtered.join("\n");
@@ -259,20 +230,18 @@ pub fn uninstall_rex_stage() -> Result<()> {
         let _ = fs::write(&init_lua, out);
     }
 
-    for skill_name in ["visioner", "rex-stage"] {
-        let skill_dir = PathBuf::from(&home)
-            .join(".agents")
-            .join("skills")
-            .join(skill_name);
-        if skill_dir.is_symlink() {
-            let _ = fs::remove_file(&skill_dir);
-        } else {
-            let skill_file = skill_dir.join("SKILL.md");
-            if skill_file.exists() {
-                let _ = fs::remove_file(&skill_file);
-            }
-            let _ = fs::remove_dir(&skill_dir);
+    let skill_dir = PathBuf::from(&home)
+        .join(".agents")
+        .join("skills")
+        .join("visioner");
+    if skill_dir.is_symlink() {
+        let _ = fs::remove_file(&skill_dir);
+    } else {
+        let skill_file = skill_dir.join("SKILL.md");
+        if skill_file.exists() {
+            let _ = fs::remove_file(&skill_file);
         }
+        let _ = fs::remove_dir(&skill_dir);
     }
 
     let examples_dir = installed_examples_dir();

@@ -1,6 +1,7 @@
 mod installer;
 mod ipc;
 mod native_window;
+mod repo_scanner;
 mod rex_bridge;
 mod terminal_ui;
 
@@ -27,12 +28,15 @@ use c4_rune_view::{
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 
-use crate::installer::{install_rex_stage, uninstall_rex_stage};
+use crate::installer::{install_visioner, uninstall_visioner};
 use crate::ipc::{
     HistoryManifest, IpcCommand, ViewerEndpointKind, load_preferred_theme, read_viewer_status,
     save_preferred_theme, send_ipc_command, send_ipc_command_for_session,
 };
 use crate::native_window::run_native_gpu_window;
+use crate::repo_scanner::{
+    ScanOptions, emit_vision_from_scan, format_scan_report_markdown, scan_repository,
+};
 use crate::rex_bridge::open_rex_split;
 use crate::terminal_ui::{TerminalUiOptions, run_terminal_kitty_ui};
 
@@ -98,6 +102,18 @@ enum Commands {
         entity: Option<String>,
         #[arg(long)]
         json: bool,
+    },
+    Scan {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        emit_vision: Option<PathBuf>,
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        diff: Option<String>,
+        #[arg(long, default_value_t = 6)]
+        max_components: usize,
     },
     Drill {
         entity: String,
@@ -244,6 +260,8 @@ enum ModelCommands {
         title: String,
         #[arg(long)]
         explain: Option<String>,
+        #[arg(long)]
+        source: Option<String>,
         #[arg(long)]
         drill_into: Option<String>,
         #[arg(long)]
@@ -479,15 +497,61 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Commands::Scan {
+            path,
+            json,
+            emit_vision,
+            diff,
+            max_components,
+        } => {
+            let diff_revision = diff.map(|rev| {
+                let trimmed = rev.trim().to_string();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                }
+            });
+            let report = scan_repository(&ScanOptions {
+                root: path,
+                max_components_per_container: max_components,
+                diff_revision,
+            })?;
+            if let Some(ref out_path) = emit_vision {
+                let dsl = emit_vision_from_scan(&report);
+                let parsed = c4_dsl::parse_c4stage(&dsl, 0);
+                if !parsed.diagnostics.is_empty() {
+                    bail!(
+                        "generated .vision failed validation: {:?}",
+                        parsed.diagnostics
+                    );
+                }
+                if let Some(parent) = out_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(out_path, dsl)?;
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", format_scan_report_markdown(&report));
+                if let Some(ref out_path) = emit_vision {
+                    println!("\nEmitted Visioner diagram: {}", out_path.display());
+                }
+            }
+            Ok(())
+        }
         Commands::Drill { entity } => {
             if !send_ipc_command(&IpcCommand::Drill { path: entity }) {
-                bail!("no active rex-stage viewer listening");
+                bail!("no active visioner viewer listening");
             }
             Ok(())
         }
         Commands::Ascend { scope } => {
             if !send_ipc_command(&IpcCommand::Ascend { scope }) {
-                bail!("no active rex-stage viewer listening");
+                bail!("no active visioner viewer listening");
             }
             Ok(())
         }
@@ -499,7 +563,7 @@ fn main() -> Result<()> {
                 "prev" => IpcCommand::FlowPrev,
                 "step" => {
                     let Some(raw_step) = value.as_deref() else {
-                        bail!("usage: rex-stage flow step <1-based-step>");
+                        bail!("usage: visioner flow step <1-based-step>");
                     };
                     let Ok(parsed_step) = raw_step.parse::<usize>() else {
                         bail!("invalid step number '{raw_step}' (expected positive integer)");
@@ -513,20 +577,20 @@ fn main() -> Result<()> {
                 }
                 "switch" => {
                     let Some(flow_id) = value.filter(|s| !s.trim().is_empty()) else {
-                        bail!("usage: rex-stage flow switch <flow_id>");
+                        bail!("usage: visioner flow switch <flow_id>");
                     };
                     IpcCommand::FlowSwitch { flow_id }
                 }
                 other => bail!("unknown flow action '{other}'"),
             };
             if !send_ipc_command(&cmd) {
-                bail!("no active rex-stage viewer listening");
+                bail!("no active visioner viewer listening");
             }
             Ok(())
         }
         Commands::Focus { targets } => {
             if !send_ipc_command(&IpcCommand::Focus { targets }) {
-                bail!("no active rex-stage viewer listening");
+                bail!("no active visioner viewer listening");
             }
             Ok(())
         }
@@ -895,8 +959,8 @@ fn main() -> Result<()> {
             print_c4stage_schema();
             Ok(())
         }
-        Commands::Install => install_rex_stage(),
-        Commands::Uninstall => uninstall_rex_stage(),
+        Commands::Install => install_visioner(),
+        Commands::Uninstall => uninstall_visioner(),
     }
 }
 
@@ -953,6 +1017,7 @@ fn handle_model_command(action: ModelCommands) -> Result<()> {
             flow_id,
             title,
             explain,
+            source,
             drill_into,
             ascend_to,
             send,
@@ -964,6 +1029,7 @@ fn handle_model_command(action: ModelCommands) -> Result<()> {
                     flow_id: &flow_id,
                     step_title: &title,
                     explain: explain.as_deref(),
+                    source: source.as_deref(),
                     drill_into: drill_into.as_deref(),
                     ascend_to: ascend_to.as_deref(),
                     send: send.as_deref(),
@@ -1267,6 +1333,7 @@ workspace "Title" [mode: c4] {{
   flow happy_path "1. Happy Path" {{
     step "1. Request Arrives" {{
       explain "Concise 1-2 sentence explanation of why this step matters."
+      source "src/api.rs:12..48"
       notes "## Trade-offs\nOptional deep dive for this step."
       inspect "State" {{ status: "pending -> verified" }}
       level root
@@ -1277,6 +1344,7 @@ workspace "Title" [mode: c4] {{
 }}
 
 # CLI:
+#   visioner scan [repo] [--json] [--diff [rev]] [--emit-vision out.vision]
 #   visioner check file.vision --json
 #   visioner open file.vision --purpose c4|learn|build --split right [--play]
 #   visioner spec file.vision [entity_path] --json
@@ -1329,7 +1397,7 @@ mod tests {
     #[test]
     fn ipc_command_json_round_trip() {
         let cmd = IpcCommand::LoadStage {
-            path: "/tmp/rex-stage/mvcc.c4stage".to_string(),
+            path: "/tmp/visioner/mvcc.c4stage".to_string(),
         };
         let raw = serde_json::to_string(&cmd).unwrap();
         let decoded: IpcCommand = serde_json::from_str(&raw).unwrap();

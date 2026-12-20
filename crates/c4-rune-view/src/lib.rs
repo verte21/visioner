@@ -14,8 +14,10 @@ use c4_model::{
     AccentTone, C4WorkspaceModel, EntityKind, EntityLifecycleStatus, EntityPath, WorkspacePurpose,
     build_worst_case_workspace,
 };
-use c4_portal_choreography::{CanvasInsets, DirectorCommand, StageDirector};
-use rune::{Color, Curve, Cx, Easing, El, Transition, canvas, col, el, row, text};
+use c4_portal_choreography::{
+    CanvasInsets, DirectorCommand, RenderSceneSnapshot, StageDirector,
+};
+use rune::{Anim, Color, Curve, Cx, Easing, El, Transition, canvas, col, el, row, text};
 
 use crate::canvas_shapes::{build_foreground_fx_shape, build_scene_canvas_shape};
 use crate::catalog_drawer::{
@@ -23,10 +25,12 @@ use crate::catalog_drawer::{
     render_theme_picker,
 };
 use crate::code_drawer::{
-    LoadedCodePreview, load_code_preview, render_code_drawer, resolve_bounded_source_path,
+    CodeArchitectureContext, CodeCallChainHop, LoadedCodePreview, load_code_preview,
+    render_code_drawer, resolve_bounded_source_path,
 };
 use crate::components::{
-    frosted_glass_surface, frosted_hud_panel, render_entity_kind_glyph, tactile_accent_button,
+    frosted_glass_surface, frosted_hud_panel, render_entity_kind_glyph_sized,
+    set_smooth_interaction_motion, tactile_accent_button, uses_smooth_interaction_motion,
 };
 use crate::hud::{
     TOP_BAR_HEIGHT, compute_bottom_dock_height, compute_stable_baseline_bottom_inset,
@@ -35,9 +39,10 @@ use crate::hud::{
 };
 use crate::notes_drawer::{render_notes_drawer, resolve_active_notes};
 use crate::theme::{
-    ALL_STAGE_THEMES, RADIUS_BADGE, RADIUS_CARD, RADIUS_CONTROL, RADIUS_ISLAND, StageThemeId,
-    accent_badge_text_color, accent_color, blend_color, code_mono_font, entity_accent,
-    entity_badge_ink, palette, set_active_theme, ui_font, ui_tabular_font, with_alpha,
+    ALL_STAGE_THEMES, C4AltitudeLevel, RADIUS_BADGE, RADIUS_CARD, RADIUS_CONTROL, RADIUS_ISLAND,
+    StageThemeId, accent_badge_text_color, accent_color, active_theme, blend_color, code_mono_font,
+    entity_accent, entity_badge_ink, palette, set_active_theme, ui_font, ui_tabular_font,
+    with_alpha,
 };
 
 pub struct StageViewState {
@@ -46,6 +51,8 @@ pub struct StageViewState {
     pub viewport: (f32, f32),
     pub show_explain_card: bool,
     pub code_preview: Option<LoadedCodePreview>,
+    pub code_context_entity: Option<EntityPath>,
+    pub code_follow_flow: bool,
     pub last_click: Option<(EntityPath, Instant)>,
     pub last_drag_point: Option<Point>,
     pub drag_origin: Option<Point>,
@@ -85,6 +92,8 @@ impl StageViewState {
             viewport,
             show_explain_card: true,
             code_preview: None,
+            code_context_entity: None,
+            code_follow_flow: false,
             last_click: None,
             last_drag_point: None,
             drag_origin: None,
@@ -153,6 +162,7 @@ impl StageViewState {
     ) {
         self.workspace_root = workspace_root;
         self.code_preview = None;
+        self.code_context_entity = None;
         if !same_file_reload {
             self.show_flows_popover = false;
             self.show_notes_drawer = false;
@@ -175,6 +185,7 @@ impl StageViewState {
 
     pub fn toggle_stress_mode(&mut self) {
         self.code_preview = None;
+        self.code_context_entity = None;
         if self.stress_mode_active {
             if let Some(restored) = self.saved_user_workspace.take() {
                 self.director
@@ -196,33 +207,303 @@ impl StageViewState {
         self.sync_layout_insets();
     }
 
+    pub fn code_sidebar_width(&self, vw: f32) -> f32 {
+        if vw >= 1100.0 {
+            (vw * 0.44).clamp(460.0, 660.0)
+        } else if vw >= 760.0 {
+            (vw * 0.46).clamp(350.0, 500.0)
+        } else {
+            (vw - 20.0).max(260.0)
+        }
+    }
+
+    pub fn docked_code_panel_geometry(&self, vw: f32, vh: f32) -> (f32, f32, f32, f32) {
+        let panel_w = self.code_sidebar_width(vw);
+        let panel_x = (vw - panel_w - 10.0).max(10.0);
+        let panel_y = TOP_BAR_HEIGHT + 10.0;
+        let panel_h = (vh - panel_y - 12.0).max(220.0);
+        (panel_x, panel_y, panel_w, panel_h)
+    }
+
     pub fn desired_insets(&self) -> CanvasInsets {
         let snap = self.director.snapshot();
         let bottom = compute_stable_baseline_bottom_inset(self, &snap) + 12.0;
+        let right = if self.code_preview.is_some() && self.viewport.0 >= 760.0 {
+            self.code_sidebar_width(self.viewport.0) + 22.0
+        } else {
+            26.0
+        };
         CanvasInsets {
             top: TOP_BAR_HEIGHT + 14.0,
-            right: 26.0,
+            right,
             bottom,
             left: 26.0,
         }
     }
 
+    fn resolve_entity_family_source(
+        &self,
+        path: &EntityPath,
+    ) -> Option<(EntityPath, c4_model::SourceLocation)> {
+        let ws = self.director.workspace();
+        if let Some(src) = ws.entity(path).and_then(|e| e.source.clone()) {
+            return Some((path.clone(), src));
+        }
+        if let Some((desc_path, src)) = ws
+            .entities()
+            .filter(|e| e.path.is_descendant_of(path))
+            .find_map(|e| e.source.clone().map(|s| (e.path.clone(), s)))
+        {
+            return Some((desc_path, src));
+        }
+        for anc in path.ancestors().into_iter().rev() {
+            if let Some(src) = ws.entity(&anc).and_then(|e| e.source.clone()) {
+                return Some((anc, src));
+            }
+        }
+        None
+    }
+
+    fn visible_projection_in_current_scope(&self, target: &EntityPath) -> Option<EntityPath> {
+        let nodes = &self.director.current_layout().nodes;
+        let mut cursor = Some(target.clone());
+        while let Some(path) = cursor {
+            if nodes.contains_key(&path) {
+                return Some(path);
+            }
+            cursor = path.parent();
+        }
+        None
+    }
+
+    fn entity_matching_source(&self, loc: &c4_model::SourceLocation) -> Option<EntityPath> {
+        self.director
+            .workspace()
+            .entities()
+            .find(|e| e.source.as_ref() == Some(loc))
+            .map(|e| e.path.clone())
+    }
+
+    fn nudge_camera_to_keep_selected_clear_of_code_sidebar(&mut self) {
+        if self.code_preview.is_none() || self.viewport.0 < 760.0 {
+            return;
+        }
+        if self.director.is_camera_or_portal_active() {
+            return;
+        }
+        let snap = self.director.snapshot();
+        let Some(ref selected) = snap.selected_node else {
+            return;
+        };
+        let Some(node) = snap
+            .nodes
+            .iter()
+            .find(|n| !n.is_ghost && &n.entity.path == selected)
+        else {
+            return;
+        };
+        let safe_right =
+            (self.viewport.0 - self.code_sidebar_width(self.viewport.0) - 34.0).max(120.0);
+        let screen_right = node.world_rect.right() * snap.camera_zoom + snap.camera_pan.x;
+        if screen_right > safe_right {
+            let shift_left = screen_right - safe_right;
+            self.director.handle_command(DirectorCommand::PanBy {
+                dx: -shift_left,
+                dy: 0.0,
+            });
+        }
+    }
+
+    pub fn build_code_architecture_context(
+        &self,
+        snapshot: &RenderSceneSnapshot,
+    ) -> CodeArchitectureContext {
+        let ws = self.director.workspace();
+        let ctx_path = self
+            .code_context_entity
+            .clone()
+            .or_else(|| {
+                self.code_preview
+                    .as_ref()
+                    .and_then(|p| self.entity_matching_source(&p.location))
+            })
+            .or_else(|| snapshot.selected_node.clone());
+        let Some(ctx) = ctx_path else {
+            return CodeArchitectureContext::default();
+        };
+        let entity = ws.entity(&ctx);
+        let summary = if self.code_follow_flow && snapshot.flow_active {
+            snapshot
+                .narrative
+                .as_ref()
+                .and_then(|n| n.explain.clone())
+                .or_else(|| entity.and_then(|e| e.description.clone()))
+        } else {
+            entity.and_then(|e| e.description.clone())
+        };
+
+        let mut callers: Vec<CodeCallChainHop> = Vec::new();
+        let mut callees: Vec<CodeCallChainHop> = Vec::new();
+        for rel in ws.relationships() {
+            let touches_to = rel.to.is_same_or_descendant_of(&ctx);
+            let touches_from = rel.from.is_same_or_descendant_of(&ctx);
+            if touches_to && !touches_from {
+                if !callers.iter().any(|h| h.peer_path == rel.from) && callers.len() < 6 {
+                    let peer_label = ws
+                        .entity(&rel.from)
+                        .map(|e| e.label.clone())
+                        .unwrap_or_else(|| rel.from.leaf_id().to_string());
+                    let has_code = self.resolve_entity_family_source(&rel.from).is_some();
+                    callers.push(CodeCallChainHop {
+                        peer_path: rel.from.clone(),
+                        peer_label,
+                        relation_label: rel.label.clone(),
+                        protocol: rel.protocol.clone(),
+                        has_code,
+                        is_inbound: true,
+                    });
+                }
+            } else if touches_from && !touches_to {
+                if !callees.iter().any(|h| h.peer_path == rel.to) && callees.len() < 6 {
+                    let peer_label = ws
+                        .entity(&rel.to)
+                        .map(|e| e.label.clone())
+                        .unwrap_or_else(|| rel.to.leaf_id().to_string());
+                    let has_code = self.resolve_entity_family_source(&rel.to).is_some();
+                    callees.push(CodeCallChainHop {
+                        peer_path: rel.to.clone(),
+                        peer_label,
+                        relation_label: rel.label.clone(),
+                        protocol: rel.protocol.clone(),
+                        has_code,
+                        is_inbound: false,
+                    });
+                }
+            }
+        }
+
+        CodeArchitectureContext {
+            entity_path: Some(ctx),
+            entity_label: entity.map(|e| e.label.clone()),
+            entity_kind: entity.map(|e| e.kind),
+            entity_tech: entity.and_then(|e| e.tech.clone()),
+            summary,
+            callers,
+            callees,
+        }
+    }
+
+    pub fn sync_live_code_preview(&mut self) {
+        if self.code_preview.is_none() {
+            return;
+        }
+        let snap = self.director.snapshot();
+        if self.code_follow_flow {
+            let target_loc = snap
+                .narrative
+                .as_ref()
+                .and_then(|n| n.source.clone())
+                .or_else(|| {
+                    snap.selected_node
+                        .as_ref()
+                        .and_then(|sel| self.resolve_entity_family_source(sel).map(|(_, s)| s))
+                });
+            if let Some(loc) = target_loc {
+                if let Some(matched) = self.entity_matching_source(&loc) {
+                    self.code_context_entity = Some(matched);
+                }
+                let unchanged = self
+                    .code_preview
+                    .as_ref()
+                    .is_some_and(|cur| cur.location == loc);
+                if !unchanged {
+                    self.code_preview = Some(load_code_preview(&self.workspace_root, &loc));
+                }
+            }
+        } else if let Some(ref ctx) = self.code_context_entity.clone()
+            && let Some((_, loc)) = self.resolve_entity_family_source(ctx)
+        {
+            let unchanged = self
+                .code_preview
+                .as_ref()
+                .is_some_and(|cur| cur.location == loc);
+            if !unchanged {
+                self.code_preview = Some(load_code_preview(&self.workspace_root, &loc));
+            }
+        }
+    }
+
     pub fn sync_layout_insets(&mut self) {
+        self.sync_live_code_preview();
         let insets = self.desired_insets();
         self.director.set_insets(insets);
     }
 
     pub fn ensure_selected_visible_above_inspector(&mut self) {
+        self.sync_live_code_preview();
         let snap = self.director.snapshot();
         let dock_h = compute_bottom_dock_height(self, &snap);
         self.director.nudge_camera_to_keep_selected_above_dock(dock_h);
     }
 
+    pub fn open_live_step_code(&mut self) {
+        let step_src = self
+            .director
+            .snapshot()
+            .narrative
+            .and_then(|n| n.source);
+        if let Some(src) = step_src {
+            self.cancel_theme_picker();
+            self.show_catalog_drawer = false;
+            self.show_notes_drawer = false;
+            self.show_flows_popover = false;
+            self.code_follow_flow = true;
+            self.code_context_entity = self.entity_matching_source(&src);
+            self.code_preview = Some(load_code_preview(&self.workspace_root, &src));
+            self.sync_layout_insets();
+        }
+    }
+
     pub fn open_code_for_entity(&mut self, path: &EntityPath) {
-        if let Some(entity) = self.director.workspace().entity(path) {
-            if let Some(ref src) = entity.source {
-                self.code_preview = Some(load_code_preview(&self.workspace_root, src));
+        if let Some((resolved_entity, src)) = self.resolve_entity_family_source(path) {
+            self.cancel_theme_picker();
+            self.show_catalog_drawer = false;
+            self.show_notes_drawer = false;
+            self.show_flows_popover = false;
+            self.code_follow_flow = false;
+            self.code_context_entity = Some(resolved_entity);
+            self.code_preview = Some(load_code_preview(&self.workspace_root, &src));
+            if let Some(vis) = self.visible_projection_in_current_scope(path) {
+                self.director
+                    .handle_command(DirectorCommand::SelectNode(Some(vis)));
             }
+            self.sync_layout_insets();
+            self.nudge_camera_to_keep_selected_clear_of_code_sidebar();
+            self.ensure_selected_visible_above_inspector();
+        }
+    }
+
+    pub fn jump_code_sidebar_to_entity(&mut self, target: EntityPath) {
+        if let Some((resolved_entity, src)) = self.resolve_entity_family_source(&target) {
+            self.code_follow_flow = false;
+            self.code_context_entity = Some(resolved_entity);
+            self.code_preview = Some(load_code_preview(&self.workspace_root, &src));
+            if let Some(vis) = self.visible_projection_in_current_scope(&target) {
+                self.director
+                    .handle_command(DirectorCommand::SelectNode(Some(vis)));
+            } else {
+                self.director
+                    .handle_command(DirectorCommand::FocusEntities(vec![target]));
+            }
+            self.sync_layout_insets();
+            self.nudge_camera_to_keep_selected_clear_of_code_sidebar();
+        } else if let Some(vis) = self.visible_projection_in_current_scope(&target) {
+            self.director
+                .handle_command(DirectorCommand::SelectNode(Some(vis)));
+            self.nudge_camera_to_keep_selected_clear_of_code_sidebar();
+        } else {
+            self.director
+                .handle_command(DirectorCommand::FocusEntities(vec![target]));
         }
     }
 
@@ -244,6 +525,7 @@ impl StageViewState {
         if is_double_click {
             if self.director.workspace().has_children(&path) {
                 self.code_preview = None;
+                self.code_context_entity = None;
                 self.director
                     .handle_command(DirectorCommand::DrillInto(path));
             } else {
@@ -252,13 +534,13 @@ impl StageViewState {
         } else {
             self.director
                 .handle_command(DirectorCommand::SelectNode(Some(path)));
+            self.nudge_camera_to_keep_selected_clear_of_code_sidebar();
             self.ensure_selected_visible_above_inspector();
         }
     }
 
     pub fn is_any_modal_open(&self) -> bool {
-        self.code_preview.is_some()
-            || self.show_catalog_drawer
+        self.show_catalog_drawer
             || self.show_notes_drawer
             || self.show_flows_popover
             || self.show_theme_picker
@@ -447,15 +729,62 @@ impl StageViewState {
     }
 
     pub fn handle_code_toggle_key(&mut self) {
+        let snap = self.director.snapshot();
         if self.code_preview.is_some() {
+            if !snap.flow_active
+                && let Some((ep, _)) = snap
+                    .selected_node
+                    .as_ref()
+                    .and_then(|sel| self.resolve_entity_family_source(sel))
+                && self.code_context_entity.as_ref() != Some(&ep)
+            {
+                self.open_code_for_entity(&ep);
+                return;
+            }
             self.code_preview = None;
+            self.code_context_entity = None;
+            self.code_follow_flow = false;
+            self.sync_layout_insets();
             return;
         }
-        if let Some(selected) = self.director.snapshot().selected_node {
+        let selected_match = snap
+            .selected_node
+            .as_ref()
+            .and_then(|sel| self.resolve_entity_family_source(sel));
+        let step_src = snap.narrative.as_ref().and_then(|n| n.source.clone());
+        let first_visible = snap
+            .nodes
+            .iter()
+            .filter(|n| !n.is_ghost)
+            .find_map(|n| n.entity.source.clone().map(|s| (n.entity.path.clone(), s)));
+        let (chosen_entity, chosen_src, follow_flow) = if snap.flow_active {
+            if let Some(src) = step_src {
+                let matched = self.entity_matching_source(&src);
+                (matched, Some(src), true)
+            } else if let Some((ep, src)) = selected_match {
+                (Some(ep), Some(src), true)
+            } else if let Some((ep, src)) = first_visible {
+                (Some(ep), Some(src), true)
+            } else {
+                (None, None, true)
+            }
+        } else if let Some((ep, src)) = selected_match {
+            (Some(ep), Some(src), false)
+        } else if let Some((ep, src)) = first_visible {
+            (Some(ep), Some(src), false)
+        } else {
+            (None, None, false)
+        };
+        if let Some(src) = chosen_src {
+            self.cancel_theme_picker();
             self.show_catalog_drawer = false;
             self.show_notes_drawer = false;
             self.show_flows_popover = false;
-            self.open_code_for_entity(&selected);
+            self.code_follow_flow = follow_flow;
+            self.code_context_entity = chosen_entity;
+            self.code_preview = Some(load_code_preview(&self.workspace_root, &src));
+            self.sync_layout_insets();
+            self.nudge_camera_to_keep_selected_clear_of_code_sidebar();
         }
     }
 
@@ -484,6 +813,21 @@ impl StageViewState {
             return;
         }
         if self.code_preview.is_some() {
+            if let Some(selected) = self.director.snapshot().selected_node
+                && self.code_context_entity.as_ref() != Some(&selected)
+            {
+                if self.director.workspace().has_children(&selected) {
+                    self.code_preview = None;
+                    self.code_context_entity = None;
+                    self.sync_layout_insets();
+                    self.director
+                        .handle_command(DirectorCommand::DrillInto(selected));
+                    return;
+                } else if self.resolve_entity_family_source(&selected).is_some() {
+                    self.open_code_for_entity(&selected);
+                    return;
+                }
+            }
             self.trigger_open_selected_in_editor();
             return;
         }
@@ -495,6 +839,50 @@ impl StageViewState {
             } else {
                 self.open_code_for_entity(&selected);
             }
+        }
+    }
+
+    pub fn ascend_one_cleanly(&mut self) {
+        if self.director.active_scope().is_none() {
+            return;
+        }
+        if !self.code_follow_flow || !self.director.is_flow_active() {
+            self.code_preview = None;
+            self.code_context_entity = None;
+            self.code_follow_flow = false;
+        }
+        self.sync_layout_insets();
+        self.director.handle_command(DirectorCommand::AscendOne);
+    }
+
+    pub fn ascend_to_cleanly(&mut self, target_scope: Option<EntityPath>) {
+        if self.director.active_scope() == target_scope.as_ref() {
+            return;
+        }
+        if !self.code_follow_flow || !self.director.is_flow_active() {
+            self.code_preview = None;
+            self.code_context_entity = None;
+            self.code_follow_flow = false;
+        }
+        self.sync_layout_insets();
+        self.director
+            .handle_command(DirectorCommand::AscendTo(target_scope));
+    }
+
+    pub fn zoom_step_around_center(&mut self, factor: f32) {
+        let prev_scope = self.director.active_scope().cloned();
+        let center = Point::new(self.viewport.0 * 0.5, self.viewport.1 * 0.5);
+        self.director.handle_command(DirectorCommand::ZoomAround {
+            factor,
+            cursor_screen: center,
+        });
+        if (!self.code_follow_flow || !self.director.is_flow_active())
+            && self.director.active_scope() != prev_scope.as_ref()
+        {
+            self.code_preview = None;
+            self.code_context_entity = None;
+            self.code_follow_flow = false;
+            self.sync_layout_insets();
         }
     }
 
@@ -512,12 +900,18 @@ impl StageViewState {
             self.show_notes_drawer = false;
         } else if self.show_flows_popover {
             self.show_flows_popover = false;
-        } else if self.code_preview.is_some() {
-            self.code_preview = None;
         } else if self.director.is_flow_active() {
             self.director.handle_command(DirectorCommand::StepPrev);
-        } else {
-            self.director.handle_command(DirectorCommand::AscendOne);
+            self.sync_layout_insets();
+        } else if self.director.active_scope().is_some() {
+            self.ascend_one_cleanly();
+        } else if self.code_preview.is_some() {
+            self.code_preview = None;
+            self.code_context_entity = None;
+            self.code_follow_flow = false;
+            self.sync_layout_insets();
+        } else if self.director.snapshot().selected_node.is_some() {
+            self.director.handle_command(DirectorCommand::SelectNode(None));
         }
     }
 
@@ -541,6 +935,9 @@ impl StageViewState {
         }
         if self.code_preview.is_some() {
             self.code_preview = None;
+            self.code_context_entity = None;
+            self.code_follow_flow = false;
+            self.sync_layout_insets();
             return false;
         }
         let snap = self.director.snapshot();
@@ -647,8 +1044,126 @@ fn handle_stage_pan_drag(
     }
 }
 
+fn apply_canvas_wheel_zoom(s: &mut StageViewState, w: rune::WheelEvent) -> bool {
+    if s.is_any_modal_open() {
+        return false;
+    }
+    let cursor = resolve_event_cursor(w.x, w.y, s.viewport);
+    let prev_scope = s.director.active_scope().cloned();
+    if w.precise {
+        if w.momentum && w.dy.abs() < 0.75 {
+            return true;
+        }
+        let factor = (w.dy * 0.0055).exp().clamp(0.80, 1.25);
+        if (factor - 1.0).abs() > 0.001 {
+            s.director
+                .handle_command(DirectorCommand::ZoomImmediateAround {
+                    factor,
+                    cursor_screen: cursor,
+                });
+        }
+    } else {
+        let steps = (w.dy.abs() / 36.0).clamp(1.0, 4.0);
+        let factor: f32 = if w.dy > 0.0 {
+            1.14_f32.powf(steps)
+        } else if w.dy < 0.0 {
+            0.88_f32.powf(steps)
+        } else {
+            1.0
+        };
+        if (factor - 1.0).abs() > 0.001 {
+            s.director.handle_command(DirectorCommand::ZoomAround {
+                factor,
+                cursor_screen: cursor,
+            });
+        }
+    }
+    if (!s.code_follow_flow || !s.director.is_flow_active())
+        && s.director.active_scope() != prev_scope.as_ref()
+    {
+        s.code_preview = None;
+        s.code_follow_flow = false;
+        s.sync_layout_insets();
+    }
+    true
+}
+
+fn apply_canvas_magnify_zoom(s: &mut StageViewState, m: rune::MagnifyEvent) -> bool {
+    if s.is_any_modal_open() {
+        return false;
+    }
+    let prev_scope = s.director.active_scope().cloned();
+    let factor = (1.0 + m.delta).clamp(0.70, 1.45);
+    if (factor - 1.0).abs() > 0.0005 {
+        let cursor = resolve_event_cursor(m.x, m.y, s.viewport);
+        s.director
+            .handle_command(DirectorCommand::ZoomImmediateAround {
+                factor,
+                cursor_screen: cursor,
+            });
+    }
+    if (!s.code_follow_flow || !s.director.is_flow_active())
+        && s.director.active_scope() != prev_scope.as_ref()
+    {
+        s.code_preview = None;
+        s.code_follow_flow = false;
+        s.sync_layout_insets();
+    }
+    true
+}
+
+fn compute_altitude_surge(snapshot: &RenderSceneSnapshot) -> f32 {
+    let portal_wave = if snapshot.portal_phase != c4_portal_choreography::PortalTransitionPhase::Idle
+    {
+        (snapshot.portal_progress.clamp(0.0, 1.0) * std::f32::consts::PI).sin()
+    } else {
+        0.0
+    };
+    let raw_surge = snapshot.scope_arrival_glow.clamp(0.0, 1.0).max(portal_wave);
+    if uses_smooth_interaction_motion() {
+        raw_surge
+    } else {
+        (raw_surge * 12.0).round() / 12.0
+    }
+}
+
+fn render_altitude_top_spotlight(snapshot: &RenderSceneSnapshot, vw: f32) -> El {
+    let altitude = C4AltitudeLevel::from_active_scope(snapshot.active_scope.as_ref());
+    let base_accent = accent_color(altitude.accent_tone());
+    let surge = compute_altitude_surge(snapshot);
+    let spot_w = (vw * 0.54).clamp(300.0, 720.0);
+    let spot_h = 108.0;
+    let spot_x = ((vw - spot_w) * 0.5).max(0.0);
+    let peak_a = if active_theme().is_light() {
+        (0.14 + 0.12 * surge).min(0.32)
+    } else {
+        (0.18 + 0.16 * surge).min(0.40)
+    };
+    let mid_a = peak_a * 0.42;
+
+    let mut spotlight = el()
+        .key("stage-altitude-spotlight")
+        .inert()
+        .absolute(spot_x, 0.0)
+        .size(spot_w, spot_h)
+        .radial_gradient(
+            [0.5, 0.0],
+            [spot_w * 0.48, spot_h * 0.94],
+            [
+                (0.0, with_alpha(base_accent, peak_a)),
+                (0.48, with_alpha(base_accent, mid_a)),
+                (1.0, Color::TRANSPARENT),
+            ],
+        );
+    if !uses_smooth_interaction_motion() {
+        spotlight = spotlight.instant_changes();
+    }
+    spotlight
+}
+
 pub fn render_stage_view(state: &StageViewState, cx: &mut Cx<StageViewState>) -> El {
     set_active_theme(state.theme);
+    set_smooth_interaction_motion(state.is_native_window);
     let pal = palette();
     let snapshot = state.director.snapshot();
     let win_sz = cx.window_size();
@@ -666,55 +1181,8 @@ pub fn render_stage_view(state: &StageViewState, cx: &mut Cx<StageViewState>) ->
         .instant_changes()
         .absolute(0.0, 0.0)
         .size(vw, vh)
-        .on_wheel(|s: &mut StageViewState, w, _| {
-            if s.code_preview.is_some() {
-                return false;
-            }
-            let cursor = resolve_event_cursor(w.x, w.y, s.viewport);
-            if w.precise {
-                if w.momentum && w.dy.abs() < 0.75 {
-                    return true;
-                }
-                let factor = (w.dy * 0.0055).exp().clamp(0.80, 1.25);
-                if (factor - 1.0).abs() > 0.001 {
-                    s.director
-                        .handle_command(DirectorCommand::ZoomImmediateAround {
-                            factor,
-                            cursor_screen: cursor,
-                        });
-                }
-            } else {
-                let factor: f32 = if w.dy > 0.0 {
-                    1.14
-                } else if w.dy < 0.0 {
-                    0.88
-                } else {
-                    1.0
-                };
-                if (factor - 1.0).abs() > 0.001 {
-                    s.director.handle_command(DirectorCommand::ZoomAround {
-                        factor,
-                        cursor_screen: cursor,
-                    });
-                }
-            }
-            true
-        })
-        .on_magnify(|s: &mut StageViewState, m, _| {
-            if s.code_preview.is_some() {
-                return false;
-            }
-            let factor = (1.0 + m.delta).clamp(0.70, 1.45);
-            if (factor - 1.0).abs() > 0.0005 {
-                let cursor = resolve_event_cursor(m.x, m.y, s.viewport);
-                s.director
-                    .handle_command(DirectorCommand::ZoomImmediateAround {
-                        factor,
-                        cursor_screen: cursor,
-                    });
-            }
-            true
-        })
+        .on_wheel(|s: &mut StageViewState, w, _| apply_canvas_wheel_zoom(s, w))
+        .on_magnify(|s: &mut StageViewState, m, _| apply_canvas_magnify_zoom(s, m))
         .child(
             canvas(bg_shape)
                 .key("stage-canvas")
@@ -730,25 +1198,59 @@ pub fn render_stage_view(state: &StageViewState, cx: &mut Cx<StageViewState>) ->
                 }),
         );
 
+    let active_altitude = C4AltitudeLevel::from_active_scope(snapshot.active_scope.as_ref());
+    let active_altitude_tone = active_altitude.accent_tone();
+    let active_altitude_accent = accent_color(active_altitude_tone);
+    let boundary_surge = compute_altitude_surge(&snapshot);
     let mut boundary_legend_rect: Option<Rect> = None;
     if let Some(ref boundary) = snapshot.boundary {
         if boundary.border_alpha > 0.03 {
-            let legend_label = format!("{} · Boundary", boundary.label);
-            let legend_font_sz = (11.2 * zoom.powf(0.80)).clamp(9.2, 13.5);
-            let legend_h = (legend_font_sz * 1.35 + 7.0).round();
-            let max_legend_w = (boundary.world_rect.width * zoom - 28.0).max(120.0);
-            let est_legend_w = (state
+            let bx_box = boundary.world_rect.x * zoom + pan.x;
+            let by_box = boundary.world_rect.y * zoom + pan.y;
+            let bw_box = boundary.world_rect.width * zoom;
+            let bh_box = boundary.world_rect.height * zoom;
+            let b_radius = 18.0 * zoom.clamp(0.55, 1.35);
+            let mut boundary_glow = el()
+                .key("scope-boundary-glow")
+                .inert()
+                .absolute(bx_box, by_box)
+                .size(bw_box, bh_box)
+                .radius(b_radius)
+                .continuous_corners()
+                .shadow_outside()
+                .shadow(
+                    0.0,
+                    36.0 + 10.0 * boundary_surge,
+                    with_alpha(
+                        active_altitude_accent,
+                        (0.20 + 0.16 * boundary_surge) * boundary.border_alpha,
+                    ),
+                );
+            if !uses_smooth_interaction_motion() {
+                boundary_glow = boundary_glow.instant_changes();
+            }
+            world_layer = world_layer.child(boundary_glow);
+
+            let badge_label = active_altitude.boundary_badge_label();
+            let legend_font_sz = (11.5 * zoom.powf(0.80)).clamp(9.4, 13.8);
+            let badge_font_sz = (legend_font_sz - 1.5).max(8.4);
+            let legend_h = (legend_font_sz * 1.42 + 8.0).round();
+            let max_legend_w = (bw_box - 28.0).max(140.0);
+            let est_badge_w = state
                 .director
-                .measure_text_width(&legend_label, legend_font_sz, true, false)
-                + 18.0)
-                .min(max_legend_w);
-            let bx = boundary.world_rect.x * zoom + pan.x + (16.0 * zoom).clamp(10.0, 20.0);
-            let by = boundary.world_rect.y * zoom + pan.y - legend_h * 0.5;
+                .measure_text_width(badge_label, badge_font_sz, true, false)
+                + 14.0;
+            let est_title_w = state
+                .director
+                .measure_text_width(&boundary.label, legend_font_sz, true, false);
+            let est_legend_w = (est_badge_w + est_title_w + 26.0).min(max_legend_w);
+            let bx = bx_box + (16.0 * zoom).clamp(10.0, 20.0);
+            let by = by_box - legend_h * 0.5;
             boundary_legend_rect = Some(Rect::new(bx, by, est_legend_w, legend_h).expand(3.0));
             let legend_fill = blend_color(
                 pal.canvas_bg,
                 pal.surface_elevated,
-                0.80,
+                0.86,
                 0.98 * boundary.border_alpha,
             );
             world_layer = world_layer.child(
@@ -758,24 +1260,48 @@ pub fn render_stage_view(state: &StageViewState, cx: &mut Cx<StageViewState>) ->
                     .max_w(max_legend_w)
                     .inert()
                     .items_center()
-                    .gap(6.0)
-                    .px(8.5)
-                    .py(3.0)
-                    .radius(RADIUS_BADGE + 1.0)
+                    .gap(7.0)
+                    .px(8.0)
+                    .py(3.5)
+                    .radius(RADIUS_BADGE + 2.0)
                     .continuous_corners()
                     .fill(legend_fill)
                     .border(
                         1.0,
-                        with_alpha(accent_color(AccentTone::Blue), 0.50 * boundary.border_alpha),
+                        with_alpha(active_altitude_accent, 0.58 * boundary.border_alpha),
+                    )
+                    .shadow(
+                        0.0,
+                        12.0,
+                        with_alpha(active_altitude_accent, 0.22 * boundary.border_alpha),
                     )
                     .child(
-                        text(legend_label)
+                        el().px(6.0)
+                            .py(1.5)
+                            .radius(RADIUS_BADGE)
+                            .continuous_corners()
+                            .fill(with_alpha(
+                                active_altitude_accent,
+                                0.22 * boundary.border_alpha,
+                            ))
+                            .border(
+                                1.0,
+                                with_alpha(active_altitude_accent, 0.55 * boundary.border_alpha),
+                            )
+                            .child(
+                                text(badge_label)
+                                    .font(ui_font(badge_font_sz, 670.0))
+                                    .color(with_alpha(
+                                        accent_badge_text_color(active_altitude_tone),
+                                        boundary.border_alpha,
+                                    )),
+                            ),
+                    )
+                    .child(
+                        text(boundary.label.clone())
                             .truncate()
-                            .font(ui_font(legend_font_sz, 590.0))
-                            .color(with_alpha(
-                                accent_badge_text_color(AccentTone::Blue),
-                                boundary.border_alpha,
-                            )),
+                            .font(ui_font(legend_font_sz, 620.0))
+                            .color(with_alpha(pal.text_primary, boundary.border_alpha)),
                     ),
             );
         }
@@ -1183,6 +1709,7 @@ pub fn render_stage_view(state: &StageViewState, cx: &mut Cx<StageViewState>) ->
         let cw = node.canonical_rect.width.max(1.0);
         let ch = node.canonical_rect.height.max(1.0);
         let render_scale = (sw / cw).min(sh / ch).max(0.05);
+        let s = render_scale;
         let q_scale = (render_scale * 20.0).round().max(4.0) * 0.05;
         let title_boost = if portal_transitioning {
             1.0
@@ -1191,13 +1718,15 @@ pub fn render_stage_view(state: &StageViewState, cx: &mut Cx<StageViewState>) ->
         };
         let chip_boost = if portal_transitioning {
             1.0
+        } else if node.child_count > 0 && node.entity.source.is_some() {
+            (0.73 / q_scale).clamp(1.0, 1.38)
         } else {
-            (0.74 / q_scale).clamp(1.0, 1.48)
+            (0.80 / q_scale).clamp(1.0, 1.62)
         };
         let desc_boost = if portal_transitioning {
             1.0
         } else {
-            (0.74 / q_scale).clamp(1.0, 1.32)
+            (0.76 / q_scale).clamp(1.0, 1.36)
         };
         let raw_title_font_sz = ((15.6 * title_boost) * 2.0).round() * 0.5;
         let chip_font_sz = ((10.6 * chip_boost) * 2.0).round() * 0.5;
@@ -1305,6 +1834,23 @@ pub fn render_stage_view(state: &StageViewState, cx: &mut Cx<StageViewState>) ->
             desc_max_lines = desc_max_lines.min(fit_lines);
         }
 
+        let quant_screen_font = |pt: f32| -> f32 { ((pt * 4.0).round() * 0.25).clamp(5.5, 48.0) };
+        let card_w = (cw * s).max(8.0);
+        let card_h = (ch * s).max(8.0);
+        let card_radius = (RADIUS_CARD * s).clamp(4.0, 26.0);
+        let s_px = (13.0 * s).max(2.5);
+        let s_v_pad = (v_pad * s).max(2.0);
+        let s_v_gap = (v_gap * s).max(1.5);
+        let s_title_font_sz = quant_screen_font(title_font_sz * s);
+        let s_chip_font_sz = quant_screen_font(chip_font_sz * s);
+        let s_cta_font_sz = quant_screen_font(cta_font_sz * s);
+        let s_desc_font_sz = quant_screen_font(desc_font_sz * s);
+        let s_tech_font_sz = quant_screen_font(tech_font_sz * s);
+        let s_badge_rad = (RADIUS_BADGE * s).clamp(2.5, 10.0);
+        let s_pill_rad = ((RADIUS_CONTROL - 1.0) * s).clamp(3.0, 11.0);
+        let s_pill_min_h = (22.0 * chip_boost.min(1.22) * s).max(12.0);
+        let shadow_s = s.clamp(0.45, 1.35);
+
         let card_key = if node.is_ghost {
             format!("ghost-node-{node_idx}-{}", node.entity.path.as_str())
         } else {
@@ -1403,21 +1949,28 @@ pub fn render_stage_view(state: &StageViewState, cx: &mut Cx<StageViewState>) ->
 
         let mut card_body = col()
             .key(card_key)
-            .absolute(cx_pos - cw * 0.5, cy_pos - ch * 0.5)
-            .w(cw)
-            .h(ch)
-            .clip_rounded(RADIUS_CARD)
-            .scale(render_scale)
-            .px(13.0)
-            .py(v_pad)
-            .gap(v_gap)
-            .radius(RADIUS_CARD)
+            .absolute(cx_pos - card_w * 0.5, cy_pos - card_h * 0.5)
+            .w(card_w)
+            .h(card_h)
+            .clip_rounded(card_radius)
+            .px(s_px)
+            .py(s_v_pad)
+            .gap(s_v_gap)
+            .radius(card_radius)
             .continuous_corners()
             .fill(card_fill)
             .gradient(card_sheen, Color::TRANSPARENT)
             .border(border_w, border_col)
-            .shadow(10.0, 26.0, with_alpha(pal.shadow_key, node.opacity))
-            .shadow(2.0, 6.0, with_alpha(pal.shadow_ambient, node.opacity));
+            .shadow(
+                10.0 * shadow_s,
+                26.0 * shadow_s,
+                with_alpha(pal.shadow_key, node.opacity),
+            )
+            .shadow(
+                2.0 * shadow_s,
+                6.0 * shadow_s,
+                with_alpha(pal.shadow_ambient, node.opacity),
+            );
         if poster_mode {
             card_body = card_body.justify_between();
         }
@@ -1437,17 +1990,28 @@ pub fn render_stage_view(state: &StageViewState, cx: &mut Cx<StageViewState>) ->
                 0.42 * glow_energy
             };
             let blur_r = if target_glow > 0.05 { 28.0 } else { 24.0 };
-            card_body =
-                card_body.shadow(0.0, blur_r, with_alpha(accent, halo_alpha * node.opacity));
+            card_body = card_body.shadow(
+                0.0,
+                blur_r * shadow_s,
+                with_alpha(accent, halo_alpha * node.opacity),
+            );
         } else if node.is_hovered {
-            card_body = card_body.shadow(0.0, 18.0, with_alpha(accent, 0.22 * node.opacity));
+            card_body = card_body.shadow(
+                0.0,
+                18.0 * shadow_s,
+                with_alpha(accent, 0.22 * node.opacity),
+            );
         }
+        let dash_s = s.clamp(0.65, 1.3);
         if node.is_external_neighbor {
-            card_body = card_body.border_dash(6.0, 4.5);
+            card_body = card_body.border_dash(6.0 * dash_s, 4.5 * dash_s);
         } else if node.entity.status == EntityLifecycleStatus::Proposed {
             card_body = card_body
-                .border(1.4, with_alpha(accent_color(AccentTone::Emerald), 0.78 * node.opacity))
-                .border_dash(7.0, 4.0);
+                .border(
+                    1.4,
+                    with_alpha(accent_color(AccentTone::Emerald), 0.78 * node.opacity),
+                )
+                .border_dash(7.0 * dash_s, 4.0 * dash_s);
         }
 
         if !node.is_ghost {
@@ -1458,15 +2022,23 @@ pub fn render_stage_view(state: &StageViewState, cx: &mut Cx<StageViewState>) ->
                 .hover_fill(card_hover_fill)
                 .hover_border(card_hover_border)
                 .press_fill(card_press_fill)
-                .press_border(card_press_border)
-                .hover_motion(
-                    Curve::tween(0.09, Easing::EASE_OUT),
-                    Curve::tween(0.11, Easing::EASE_OUT),
-                )
-                .press_motion(
-                    Curve::tween(0.08, Easing::EASE_OUT),
-                    Curve::tween(0.14, Easing::EASE_OUT),
-                )
+                .press_border(card_press_border);
+            card_body = if uses_smooth_interaction_motion() {
+                card_body
+                    .hover_motion(
+                        Curve::tween(0.09, Easing::EASE_OUT),
+                        Curve::tween(0.11, Easing::EASE_OUT),
+                    )
+                    .press_motion(
+                        Curve::tween(0.08, Easing::EASE_OUT),
+                        Curve::tween(0.14, Easing::EASE_OUT),
+                    )
+            } else {
+                card_body
+                    .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                    .press_motion(Anim::INSTANT, Anim::INSTANT)
+            };
+            card_body = card_body
                 .on_press(move |s: &mut StageViewState| {
                     s.handle_node_click(click_path.clone());
                 })
@@ -1484,33 +2056,37 @@ pub fn render_stage_view(state: &StageViewState, cx: &mut Cx<StageViewState>) ->
         }
 
         if detail_alpha > 0.04 {
+            let kind_glyph_sz = (12.5 * chip_boost * s).clamp(7.5, 22.0);
             let kind_chip = row()
                 .items_center()
-                .gap(4.5)
-                .px(6.0)
-                .py(2.0)
-                .radius(RADIUS_BADGE)
+                .gap((4.2 * s).max(1.5))
+                .px((6.0 * s).max(2.5))
+                .py((2.0 * s).max(1.0))
+                .radius(s_badge_rad)
                 .continuous_corners()
                 .fill(with_alpha(accent, 0.14 * detail_alpha))
                 .border(1.0, with_alpha(accent, 0.30 * detail_alpha))
-                .child(render_entity_kind_glyph(
+                .child(render_entity_kind_glyph_sized(
                     node.entity.kind,
                     with_alpha(badge_ink, detail_alpha),
+                    kind_glyph_sz,
                 ))
                 .child(
                     text(node.entity.kind.badge_label())
-                        .font(ui_font(chip_font_sz, 610.0))
+                        .font(ui_font(s_chip_font_sz, 610.0))
                         .color(with_alpha(badge_ink, detail_alpha)),
                 );
 
             let mut header_left = row()
                 .items_center()
-                .gap(5.0)
+                .gap((5.0 * s).max(2.0))
                 .shrink()
                 .min_w(0.0)
                 .child(kind_chip);
 
-            let min_cw_for_inventory = if node.entity.todos.is_empty() {
+            let min_cw_for_inventory = if node.entity.source.is_some() {
+                296.0
+            } else if node.entity.todos.is_empty() {
                 264.0
             } else {
                 284.0
@@ -1519,7 +2095,10 @@ pub fn render_stage_view(state: &StageViewState, cx: &mut Cx<StageViewState>) ->
                 header_left = header_left.child(
                     text(format_child_inventory(node.entity.level, node.child_count))
                         .truncate()
-                        .font(ui_tabular_font(10.4, 510.0))
+                        .font(ui_tabular_font(
+                            quant_screen_font(10.4 * chip_boost * s),
+                            510.0,
+                        ))
                         .color(with_alpha(pal.text_secondary, detail_alpha * 0.90)),
                 );
             }
@@ -1529,29 +2108,38 @@ pub fn render_stage_view(state: &StageViewState, cx: &mut Cx<StageViewState>) ->
                 let status_tone = node.entity.status.accent();
                 let status_col = accent_color(status_tone);
                 header_left = header_left.child(
-                    el().px(5.0)
-                        .py(1.5)
-                        .radius(4.0)
+                    el().px((5.0 * s).max(2.0))
+                        .py((1.5 * s).max(0.8))
+                        .radius((4.0 * s).clamp(2.5, 8.0))
                         .continuous_corners()
                         .fill(with_alpha(status_col, 0.16 * detail_alpha))
                         .border(1.0, with_alpha(status_col, 0.42 * detail_alpha))
                         .child(
                             text(status_label)
-                                .font(ui_font(9.8, 630.0))
-                                .color(with_alpha(accent_badge_text_color(status_tone), detail_alpha)),
+                                .font(ui_font(
+                                    quant_screen_font(9.8 * chip_boost * s),
+                                    630.0,
+                                ))
+                                .color(with_alpha(
+                                    accent_badge_text_color(status_tone),
+                                    detail_alpha,
+                                )),
                         ),
                 );
             }
             if !node.entity.todos.is_empty() {
                 header_left = header_left.child(
-                    el().px(5.0)
-                        .py(1.5)
-                        .radius(4.0)
+                    el().px((5.0 * s).max(2.0))
+                        .py((1.5 * s).max(0.8))
+                        .radius((4.0 * s).clamp(2.5, 8.0))
                         .continuous_corners()
                         .fill(with_alpha(pal.todo_coral, 0.18 * detail_alpha))
                         .child(
                             text(format!("!{}", node.entity.todos.len()))
-                                .font(ui_tabular_font(10.4, 640.0))
+                                .font(ui_tabular_font(
+                                    quant_screen_font(10.4 * chip_boost * s),
+                                    640.0,
+                                ))
                                 .color(with_alpha(pal.todo_coral, detail_alpha)),
                         ),
                 );
@@ -1561,10 +2149,62 @@ pub fn render_stage_view(state: &StageViewState, cx: &mut Cx<StageViewState>) ->
                 .w_full()
                 .items_center()
                 .justify_between()
-                .gap(6.0)
+                .gap((5.0 * s).max(2.0))
                 .child(header_left);
 
+            let mut right_actions = row().items_center().gap((4.0 * s).max(1.5));
+            let mut has_right_action = false;
+
+            if node.entity.source.is_some() {
+                has_right_action = true;
+                let is_active_code = state.code_preview.is_some()
+                    && state.code_context_entity.as_ref() == Some(&node.entity.path);
+                let pill_key = if node.is_ghost {
+                    format!("ghost-code-pill-{node_idx}-{}", node.entity.path.as_str())
+                } else {
+                    format!("code-pill-{}", node.entity.path.as_str())
+                };
+                let code_label = if node.child_count > 0 && cw < 285.0 {
+                    "</>"
+                } else {
+                    "</> Code"
+                };
+                let code_px = if node.child_count > 0 && cw < 285.0 {
+                    5.5
+                } else {
+                    7.0
+                };
+                let mut code_pill = tactile_accent_button(
+                    pill_key,
+                    &pal,
+                    accent_color(AccentTone::Emerald),
+                    is_active_code,
+                )
+                .min_h(s_pill_min_h)
+                .px((code_px * s).max(2.5))
+                .py((2.2 * s).max(1.0))
+                .radius(s_pill_rad)
+                .opacity(detail_alpha)
+                .child(
+                    text(code_label)
+                        .font(code_mono_font((s_cta_font_sz - 0.25).max(5.5), 580.0))
+                        .color(if is_active_code {
+                            pal.text_primary
+                        } else {
+                            accent_badge_text_color(AccentTone::Emerald)
+                        }),
+                );
+                if !node.is_ghost {
+                    let code_path = node.entity.path.clone();
+                    code_pill = code_pill.on_press(move |s: &mut StageViewState| {
+                        s.open_code_for_entity(&code_path);
+                    });
+                }
+                right_actions = right_actions.child(code_pill);
+            }
+
             if node.child_count > 0 {
+                has_right_action = true;
                 let highlighted_cta =
                     node.is_selected || node.is_hovered || target_glow > 0.25;
                 let pill_key = if node.is_ghost {
@@ -1574,57 +2214,32 @@ pub fn render_stage_view(state: &StageViewState, cx: &mut Cx<StageViewState>) ->
                 };
                 let mut dive_pill =
                     tactile_accent_button(pill_key, &pal, accent, highlighted_cta)
-                        .min_h(22.0)
-                        .px(7.5)
-                        .py(2.5)
-                        .radius(RADIUS_CONTROL - 1.0)
+                        .min_h(s_pill_min_h)
+                        .px((7.2 * s).max(3.0))
+                        .py((2.2 * s).max(1.0))
+                        .radius(s_pill_rad)
                         .opacity(detail_alpha)
                         .child(
                             text("Zoom in ⤵")
-                                .font(ui_font(cta_font_sz, 600.0))
+                                .font(ui_font(s_cta_font_sz, 600.0))
                                 .color(pal.text_primary),
                         );
                 if !node.is_ghost {
                     let drill_path = node.entity.path.clone();
                     dive_pill = dive_pill.on_press(move |s: &mut StageViewState| {
                         s.code_preview = None;
+                        s.code_context_entity = None;
+                        s.sync_layout_insets();
                         s.director
                             .handle_command(DirectorCommand::DrillInto(drill_path.clone()));
                     });
                 }
-                header_row = header_row.child(dive_pill);
-            } else if node.entity.source.is_some() {
-                let pill_key = if node.is_ghost {
-                    format!("ghost-code-pill-{node_idx}-{}", node.entity.path.as_str())
-                } else {
-                    format!("code-pill-{}", node.entity.path.as_str())
-                };
-                let mut code_pill = tactile_accent_button(
-                    pill_key,
-                    &pal,
-                    accent_color(AccentTone::Emerald),
-                    false,
-                )
-                .min_h(22.0)
-                .px(7.0)
-                .py(2.5)
-                .radius(RADIUS_CONTROL - 1.0)
-                .opacity(detail_alpha)
-                .child(
-                    text("</> Code")
-                        .font(code_mono_font(cta_font_sz - 0.5, 560.0))
-                        .color(accent_badge_text_color(AccentTone::Emerald)),
-                );
-                if !node.is_ghost {
-                    let code_path = node.entity.path.clone();
-                    code_pill = code_pill.on_press(move |s: &mut StageViewState| {
-                        s.open_code_for_entity(&code_path);
-                    });
-                }
-                header_row = header_row.child(code_pill);
-            } else if snapshot.workspace_purpose == WorkspacePurpose::Build
+                right_actions = right_actions.child(dive_pill);
+            } else if node.entity.source.is_none()
+                && snapshot.workspace_purpose == WorkspacePurpose::Build
                 && !matches!(node.entity.kind, EntityKind::Actor | EntityKind::ExternalSystem)
             {
+                has_right_action = true;
                 let pill_key = if node.is_ghost {
                     format!("ghost-spec-pill-{node_idx}-{}", node.entity.path.as_str())
                 } else {
@@ -1636,14 +2251,14 @@ pub fn render_stage_view(state: &StageViewState, cx: &mut Cx<StageViewState>) ->
                     accent_color(AccentTone::Amber),
                     false,
                 )
-                .min_h(22.0)
-                .px(7.0)
-                .py(2.5)
-                .radius(RADIUS_CONTROL - 1.0)
+                .min_h(s_pill_min_h)
+                .px((6.8 * s).max(3.0))
+                .py((2.2 * s).max(1.0))
+                .radius(s_pill_rad)
                 .opacity(detail_alpha)
                 .child(
                     text("⚡ Spec")
-                        .font(ui_font(cta_font_sz - 0.4, 600.0))
+                        .font(ui_font((s_cta_font_sz - 0.25).max(5.5), 600.0))
                         .color(accent_badge_text_color(AccentTone::Amber)),
                 );
                 if !node.is_ghost {
@@ -1652,10 +2267,12 @@ pub fn render_stage_view(state: &StageViewState, cx: &mut Cx<StageViewState>) ->
                         s.open_notes_for_entity(&spec_path);
                     });
                 }
-                header_row = header_row.child(spec_pill);
-            } else if snapshot.workspace_purpose == WorkspacePurpose::Learn
+                right_actions = right_actions.child(spec_pill);
+            } else if node.entity.source.is_none()
+                && snapshot.workspace_purpose == WorkspacePurpose::Learn
                 && node.entity.notes.is_some()
             {
+                has_right_action = true;
                 let pill_key = if node.is_ghost {
                     format!("ghost-notes-pill-{node_idx}-{}", node.entity.path.as_str())
                 } else {
@@ -1667,14 +2284,14 @@ pub fn render_stage_view(state: &StageViewState, cx: &mut Cx<StageViewState>) ->
                     accent_color(AccentTone::Cyan),
                     false,
                 )
-                .min_h(22.0)
-                .px(7.0)
-                .py(2.5)
-                .radius(RADIUS_CONTROL - 1.0)
+                .min_h(s_pill_min_h)
+                .px((6.8 * s).max(3.0))
+                .py((2.2 * s).max(1.0))
+                .radius(s_pill_rad)
                 .opacity(detail_alpha)
                 .child(
                     text("Notes")
-                        .font(ui_font(cta_font_sz - 0.4, 600.0))
+                        .font(ui_font((s_cta_font_sz - 0.25).max(5.5), 600.0))
                         .color(accent_badge_text_color(AccentTone::Cyan)),
                 );
                 if !node.is_ghost {
@@ -1683,7 +2300,11 @@ pub fn render_stage_view(state: &StageViewState, cx: &mut Cx<StageViewState>) ->
                         s.open_notes_for_entity(&notes_path);
                     });
                 }
-                header_row = header_row.child(notes_pill);
+                right_actions = right_actions.child(notes_pill);
+            }
+
+            if has_right_action {
+                header_row = header_row.child(right_actions);
             }
 
             card_body = card_body.child(header_row);
@@ -1693,7 +2314,7 @@ pub fn render_stage_view(state: &StageViewState, cx: &mut Cx<StageViewState>) ->
             text(node.entity.label.clone())
                 .w_full()
                 .max_lines(2)
-                .font(ui_font(title_font_sz, 650.0))
+                .font(ui_font(s_title_font_sz, 650.0))
                 .color(with_alpha(pal.text_primary, title_alpha)),
         );
 
@@ -1701,17 +2322,17 @@ pub fn render_stage_view(state: &StageViewState, cx: &mut Cx<StageViewState>) ->
             if let Some(ref tech) = node.entity.tech.as_ref().filter(|t| !t.trim().is_empty()) {
                 card_body = card_body.child(
                     row().w_full().items_center().child(
-                        el().max_w(cw - 26.0)
-                            .px(6.5)
-                            .py(2.0)
-                            .radius(RADIUS_BADGE)
+                        el().max_w((card_w - 2.0 * s_px).max(32.0))
+                            .px((6.5 * s).max(2.5))
+                            .py((2.0 * s).max(1.0))
+                            .radius(s_badge_rad)
                             .continuous_corners()
                             .fill(with_alpha(pal.surface_inset, 0.78 * detail_alpha))
                             .border(1.0, with_alpha(pal.hairline_subtle, 0.72 * detail_alpha))
                             .child(
                                 text((*tech).clone())
                                     .truncate()
-                                    .font(code_mono_font(tech_font_sz, 510.0))
+                                    .font(code_mono_font(s_tech_font_sz, 510.0))
                                     .color(with_alpha(badge_ink, 0.94 * detail_alpha)),
                             ),
                     ),
@@ -1730,7 +2351,7 @@ pub fn render_stage_view(state: &StageViewState, cx: &mut Cx<StageViewState>) ->
                         text((*desc).clone())
                             .w_full()
                             .max_lines(desc_max_lines)
-                            .font(ui_font(desc_font_sz, 450.0))
+                            .font(ui_font(s_desc_font_sz, 450.0))
                             .color(with_alpha(desc_ink, detail_alpha * desc_reveal)),
                     );
                 }
@@ -1742,7 +2363,10 @@ pub fn render_stage_view(state: &StageViewState, cx: &mut Cx<StageViewState>) ->
                         text(format!("@todo: {todo}"))
                             .w_full()
                             .max_lines(2)
-                            .font(code_mono_font(10.6, 520.0))
+                            .font(code_mono_font(
+                                quant_screen_font(10.6 * desc_boost * s),
+                                520.0,
+                            ))
                             .color(with_alpha(pal.todo_coral, detail_alpha * todo_reveal)),
                     );
                 }
@@ -1753,17 +2377,20 @@ pub fn render_stage_view(state: &StageViewState, cx: &mut Cx<StageViewState>) ->
                 let badge_border_alpha = (0.50 + 0.42 * impact_flash).min(0.96) * detail_alpha;
                 card_body = card_body.child(
                     row().w_full().items_center().child(
-                        el().max_w(cw - 26.0)
-                            .px(7.0)
-                            .py(2.5)
-                            .radius(RADIUS_BADGE)
+                        el().max_w((card_w - 2.0 * s_px).max(32.0))
+                            .px((7.0 * s).max(2.5))
+                            .py((2.5 * s).max(1.0))
+                            .radius(s_badge_rad)
                             .continuous_corners()
                             .fill(with_alpha(accent, badge_fill_alpha))
                             .border(1.0, with_alpha(accent, badge_border_alpha))
                             .child(
                                 text(badge.clone())
                                     .truncate()
-                                    .font(code_mono_font(10.6, 590.0))
+                                    .font(code_mono_font(
+                                        quant_screen_font(10.6 * chip_boost * s),
+                                        590.0,
+                                    ))
                                     .color(with_alpha(pal.text_primary, detail_alpha)),
                             ),
                     ),
@@ -1890,6 +2517,7 @@ pub fn render_stage_view(state: &StageViewState, cx: &mut Cx<StageViewState>) ->
             }
         })
         .child(world_layer)
+        .child(render_altitude_top_spotlight(&snapshot, vw))
         .child(
             el().key("hud-topbar-layer")
                 .absolute(0.0, 0.0)
@@ -1897,28 +2525,38 @@ pub fn render_stage_view(state: &StageViewState, cx: &mut Cx<StageViewState>) ->
                 .child(render_top_bar(state, &snapshot, vw)),
         );
 
+    let left_pane_w = if state.code_preview.is_some() && vw >= 760.0 {
+        (vw - state.code_sidebar_width(vw) - 20.0).max(240.0)
+    } else {
+        vw
+    };
+
     if snapshot.transition_banner_alpha > 0.02
         && let Some((ref tag, ref label)) = snapshot.transition_banner
     {
         let banner_alpha = snapshot.transition_banner_alpha.clamp(0.0, 1.0);
-        let cue_tone = if snapshot.transition_banner_is_ascend {
-            AccentTone::Violet
-        } else if label.contains("Entering") || tag.contains("Diving") || tag.contains("Inside") {
+        let cue_tone = if snapshot.transition_banner_is_ascend
+            || tag.contains("Diving")
+            || tag.contains("Inside")
+        {
+            active_altitude_tone
+        } else if label.contains("Entering") {
             AccentTone::Cyan
         } else {
             AccentTone::Emerald
         };
         let cue_accent = accent_color(cue_tone);
+        let banner_max_w = (left_pane_w - 32.0).max(180.0);
         let est_w = (state.director.measure_text_width(tag, 10.6, true, false)
             + state.director.measure_text_width(label, 11.8, true, false)
             + 56.0)
-            .clamp(180.0, (vw - 32.0).max(180.0));
-        let px = ((vw - est_w) * 0.5).max(16.0);
+            .clamp(180.0, banner_max_w);
+        let px = ((left_pane_w - est_w) * 0.5).max(12.0);
         let arrival_pill = frosted_glass_surface(
             row()
                 .key("step-transition-arrival-pill")
                 .absolute(px, TOP_BAR_HEIGHT + 14.0)
-                .max_w((vw - 32.0).max(180.0))
+                .max_w(banner_max_w)
                 .px(11.0)
                 .py(6.0)
                 .items_center()
@@ -1944,7 +2582,7 @@ pub fn render_stage_view(state: &StageViewState, cx: &mut Cx<StageViewState>) ->
         )
         .child(
             text(label.clone())
-                .max_w((vw - 140.0).max(120.0))
+                .max_w((banner_max_w - 110.0).max(96.0))
                 .truncate()
                 .font(ui_font(11.8, 600.0))
                 .color(pal.text_primary),
@@ -1959,11 +2597,11 @@ pub fn render_stage_view(state: &StageViewState, cx: &mut Cx<StageViewState>) ->
             .any(|n| !n.is_ghost && &n.entity.path == sel)
     });
     let is_compact_explore = !snapshot.flow_active && !has_visible_selected;
-    let dock_w = (vw - 24.0).clamp(240.0, 1080.0);
+    let dock_w = (left_pane_w - 24.0).clamp(240.0, 1080.0);
     let dock_x = if is_compact_explore {
         16.0
     } else {
-        ((vw - dock_w) * 0.5).max(12.0)
+        ((left_pane_w - dock_w) * 0.5).max(12.0)
     };
     let dock_h = compute_bottom_dock_height(state, &snapshot);
     let dock_y = (vh - dock_h).max(TOP_BAR_HEIGHT + 18.0);
@@ -1971,6 +2609,8 @@ pub fn render_stage_view(state: &StageViewState, cx: &mut Cx<StageViewState>) ->
         root = root.child(
             el().key("hud-explore-launcher-layer")
                 .pin(Some(16.0), None, None, Some(12.0))
+                .on_wheel(|s: &mut StageViewState, w, _| apply_canvas_wheel_zoom(s, w))
+                .on_magnify(|s: &mut StageViewState, m, _| apply_canvas_magnify_zoom(s, m))
                 .child(render_explore_launcher_pill(state, &snapshot)),
         );
     } else {
@@ -1978,6 +2618,8 @@ pub fn render_stage_view(state: &StageViewState, cx: &mut Cx<StageViewState>) ->
             el().key("hud-bottom-dock-layer")
                 .pin(Some(dock_x), None, None, Some(12.0))
                 .w(dock_w)
+                .on_wheel(|s: &mut StageViewState, w, _| apply_canvas_wheel_zoom(s, w))
+                .on_magnify(|s: &mut StageViewState, m, _| apply_canvas_magnify_zoom(s, m))
                 .child(render_bottom_dock(state, &snapshot, dock_w)),
         );
     }
@@ -2156,38 +2798,29 @@ pub fn render_stage_view(state: &StageViewState, cx: &mut Cx<StageViewState>) ->
     }
 
     if let Some(ref preview) = state.code_preview {
-        let modal_w = (vw - 44.0).clamp(300.0, 680.0);
-        let max_body_h = (vh - 180.0).clamp(150.0, 520.0);
+        let (panel_x, panel_y, panel_w, panel_h) = state.docked_code_panel_geometry(vw, vh);
+        let arch = state.build_code_architecture_context(&snapshot);
+        let live_step_sync = state.code_follow_flow && snapshot.flow_active;
         let drawer = render_code_drawer(
             preview,
-            modal_w,
-            max_body_h,
-            |s: &mut StageViewState| s.code_preview = None,
+            &arch,
+            live_step_sync,
+            panel_w,
+            panel_h,
+            |s: &mut StageViewState| {
+                s.code_preview = None;
+                s.code_context_entity = None;
+                s.code_follow_flow = false;
+                s.sync_layout_insets();
+            },
             |s: &mut StageViewState| s.trigger_open_selected_in_editor(),
+            |s: &mut StageViewState, target: EntityPath| s.jump_code_sidebar_to_entity(target),
         );
-        let dx = ((vw - modal_w) * 0.5).max(16.0);
-        let est_drawer_h = (preview.lines.len() as f32 * 21.0 + 74.0).min(max_body_h + 62.0);
-        let dy = ((vh - est_drawer_h) * 0.5).max(TOP_BAR_HEIGHT + 12.0);
-        root = root
-            .child(
-                el().key("hud-code-scrim")
-                    .absolute(0.0, 0.0)
-                    .size(vw, vh)
-                    .fill(pal.scrim_backdrop)
-                    .transition(Transition::opacity())
-                    .transition_motion(
-                        Curve::tween(0.16, Easing::EASE_OUT),
-                        Curve::tween(0.11, Easing::EASE_OUT),
-                    )
-                    .on_press(|s: &mut StageViewState| {
-                        s.code_preview = None;
-                    }),
-            )
-            .child(
-                el().key("hud-code-drawer-layer")
-                    .absolute(dx, dy)
-                    .child(drawer),
-            );
+        root = root.child(
+            el().key("hud-code-drawer-layer")
+                .absolute(panel_x, panel_y)
+                .child(drawer),
+        );
     }
 
     root
@@ -2771,5 +3404,650 @@ mod tests {
         assert!(resolve_bounded_source_path(Path::new("/tmp"), "/etc/passwd").is_err());
         assert!(resolve_bounded_source_path(Path::new("/tmp"), "../../etc/passwd").is_err());
         assert!(resolve_bounded_source_path(Path::new("."), "-rf").is_err());
+    }
+
+    #[test]
+    fn terminal_hover_settles_in_single_frame_while_native_window_keeps_smooth_tween() {
+        let mut ws = C4WorkspaceModel::new("HoverMotion");
+        ws.upsert_entity(C4Entity::new(
+            EntityPath::parse("api").unwrap(),
+            "Checkout API",
+            EntityLevel::Root,
+            EntityKind::Service,
+        ));
+
+        let terminal_state = StageViewState::new(ws.clone(), PathBuf::from("."), (1280.0, 800.0));
+        let mut terminal_rt = rune::Runtime::new(
+            terminal_state,
+            render_stage_view,
+            (1280.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        terminal_rt.add_font(c4_layout::ROBOTO_REGULAR);
+        terminal_rt.add_font(c4_layout::ROBOTO_BOLD);
+        terminal_rt.add_font(c4_layout::FIRA_CODE_REGULAR);
+        terminal_rt.set_font_families("Roboto", "Fira Code");
+        terminal_rt.frame(0.0);
+
+        let (card_x, card_y) = terminal_rt.find("node-api").expect("node-api rect");
+        terminal_rt.pointer_move(card_x, card_y);
+        assert!(
+            !terminal_rt.frame(1.0 / 60.0),
+            "terminal hover on C4 card should settle in one frame without tween backlog"
+        );
+        assert_eq!(
+            terminal_rt.state.director.hovered_node().map(|p| p.as_str()),
+            Some("api")
+        );
+
+        let (btn_x, btn_y) = terminal_rt
+            .find("btn-notes-drawer")
+            .expect("btn-notes-drawer rect");
+        terminal_rt.pointer_move(btn_x, btn_y);
+        assert!(
+            !terminal_rt.frame(1.0 / 60.0),
+            "terminal hover on HUD button should settle in one frame without tween backlog"
+        );
+        assert!(terminal_rt.state.director.hovered_node().is_none());
+
+        let mut native_state = StageViewState::new(ws, PathBuf::from("."), (1280.0, 800.0));
+        native_state.is_native_window = true;
+        let mut native_rt = rune::Runtime::new(
+            native_state,
+            render_stage_view,
+            (1280.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        native_rt.add_font(c4_layout::ROBOTO_REGULAR);
+        native_rt.add_font(c4_layout::ROBOTO_BOLD);
+        native_rt.add_font(c4_layout::FIRA_CODE_REGULAR);
+        native_rt.set_font_families("Roboto", "Fira Code");
+        native_rt.frame(0.0);
+
+        let (native_btn_x, native_btn_y) = native_rt
+            .find("btn-notes-drawer")
+            .expect("native btn-notes-drawer rect");
+        native_rt.pointer_move(native_btn_x, native_btn_y);
+        assert!(
+            native_rt.frame(1.0 / 60.0),
+            "native window mode should keep smooth multi-frame hover tween"
+        );
+    }
+
+    #[test]
+    fn live_code_panel_syncs_with_flow_step_sources_without_blocking_navigation() {
+        use c4_model::{FlowDefinition, FlowOperation, FlowStep, SourceLocation};
+
+        let mut ws = C4WorkspaceModel::new("StepCodeSync");
+        let mut api = C4Entity::new(
+            EntityPath::parse("api").unwrap(),
+            "Auth API",
+            EntityLevel::Root,
+            EntityKind::Service,
+        );
+        api.source = Some(SourceLocation::parse("Cargo.toml:1..10").unwrap());
+        ws.upsert_entity(api);
+
+        let mut step1 = FlowStep::new("1. Explicit step source");
+        step1.source = Some(SourceLocation::parse("Cargo.toml:2..6").unwrap());
+        step1.operations.push(FlowOperation::Focus {
+            targets: vec![EntityPath::parse("api").unwrap()],
+        });
+
+        let mut step2 = FlowStep::new("2. Fallback entity source");
+        step2.operations.push(FlowOperation::MutateNode {
+            target: EntityPath::parse("api").unwrap(),
+            badge: Some("VERIFIED".to_string()),
+            accent: Some(AccentTone::Emerald),
+        });
+
+        ws.add_flow(FlowDefinition {
+            id: "sync_flow".to_string(),
+            title: "Sync Flow".to_string(),
+            steps: vec![step1, step2],
+        });
+
+        let mut state = StageViewState::new(ws, PathBuf::from("."), (1280.0, 800.0));
+        state.director.handle_command(DirectorCommand::StartFlow(0));
+        state.open_live_step_code();
+
+        assert!(state.code_preview.is_some());
+        assert!(state.code_follow_flow);
+        assert!(
+            !state.is_any_modal_open(),
+            "docked live code panel must not block flow stepping shortcuts"
+        );
+        assert_eq!(
+            state
+                .code_preview
+                .as_ref()
+                .map(|p| p.location.display_compact()),
+            Some("Cargo.toml:2..6".to_string())
+        );
+        assert!(
+            state.desired_insets().right > 300.0,
+            "wide viewport should reserve right inset for docked live code panel"
+        );
+
+        state.director.handle_command(DirectorCommand::StepNext);
+        state.sync_layout_insets();
+        assert_eq!(
+            state
+                .code_preview
+                .as_ref()
+                .map(|p| p.location.display_compact()),
+            Some("Cargo.toml:1..10".to_string())
+        );
+    }
+
+    #[test]
+    fn wheel_zoom_out_over_selected_inspector_and_backspace_with_docked_code_ascend_cleanly() {
+        let mut ws = C4WorkspaceModel::new("SelectedZoomOut");
+        let payments = EntityPath::parse("payments").unwrap();
+        let payments_api = EntityPath::parse("payments.api").unwrap();
+        ws.upsert_entity(C4Entity::new(
+            payments.clone(),
+            "Payments Platform",
+            EntityLevel::Root,
+            EntityKind::SoftwareSystem,
+        ));
+        let mut api = C4Entity::new(
+            payments_api.clone(),
+            "Checkout API",
+            EntityLevel::Container,
+            EntityKind::Service,
+        );
+        api.source = c4_model::SourceLocation::parse("Cargo.toml:1..8");
+        ws.upsert_entity(api);
+
+        let state = StageViewState::new(ws, PathBuf::from("."), (1280.0, 800.0));
+        let mut rt = rune::Runtime::new(
+            state,
+            render_stage_view,
+            (1280.0, 800.0),
+            rune::Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        rt.add_font(c4_layout::ROBOTO_REGULAR);
+        rt.add_font(c4_layout::ROBOTO_BOLD);
+        rt.add_font(c4_layout::FIRA_CODE_REGULAR);
+        rt.set_font_families("Roboto", "Fira Code");
+        rt.frame(0.0);
+
+        rt.state
+            .director
+            .handle_command(DirectorCommand::DrillInto(payments.clone()));
+        for _ in 0..60 {
+            rt.state.director.advance_clock(1.0 / 60.0);
+        }
+        rt.state.handle_node_click(payments_api.clone());
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.state.director.active_scope(), Some(&payments));
+        let (insp_x, insp_y) = rt
+            .find("hud-entity-inspector")
+            .expect("selected entity inspector rect");
+        rt.pointer_move(insp_x, insp_y);
+
+        for _ in 0..16 {
+            rt.wheel_event(
+                rune::WheelEvent::new(0.0, -42.0)
+                    .at(insp_x, insp_y)
+                    .precise(true)
+                    .phase(rune::GesturePhase::Moved),
+            );
+            rt.state.director.advance_clock(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+        }
+        rt.wheel_event(
+            rune::WheelEvent::new(0.0, 6.0)
+                .at(insp_x, insp_y)
+                .precise(true)
+                .phase(rune::GesturePhase::Moved),
+        );
+        for _ in 0..45 {
+            rt.state.director.advance_clock(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.state.director.active_scope().is_none(),
+            "wheel zoom-out over selected inspector must ascend cleanly to root"
+        );
+
+        rt.state
+            .director
+            .handle_command(DirectorCommand::DrillInto(payments.clone()));
+        for _ in 0..60 {
+            rt.state.director.advance_clock(1.0 / 60.0);
+        }
+        rt.state.handle_node_click(payments_api.clone());
+        rt.state.open_code_for_entity(&payments_api);
+        assert!(rt.state.code_preview.is_some());
+
+        rt.state.handle_backspace_key();
+        assert!(
+            rt.state.director.active_scope().is_none(),
+            "backspace inside nested scope must ascend even with docked code panel open"
+        );
+        assert!(
+            rt.state.code_preview.is_none(),
+            "ascending out of scope should dismiss stale entity code preview"
+        );
+    }
+
+    #[test]
+    fn center_altitude_track_and_lit_boundary_reflect_c1_to_c4_without_edge_fog_or_idle_frames() {
+        let mut ws = C4WorkspaceModel::new("AltitudeTrack");
+        let c1 = EntityPath::parse("sys").unwrap();
+        let c2 = EntityPath::parse("sys.api").unwrap();
+        let c3 = EntityPath::parse("sys.api.auth").unwrap();
+        let c4 = EntityPath::parse("sys.api.auth.verify").unwrap();
+
+        ws.upsert_entity(C4Entity::new(
+            c1.clone(),
+            "Core System",
+            EntityLevel::Root,
+            EntityKind::SoftwareSystem,
+        ));
+        ws.upsert_entity(C4Entity::new(
+            c2.clone(),
+            "API Container",
+            EntityLevel::Container,
+            EntityKind::Service,
+        ));
+        ws.upsert_entity(C4Entity::new(
+            c3.clone(),
+            "Auth Component",
+            EntityLevel::Component,
+            EntityKind::Component,
+        ));
+        ws.upsert_entity(C4Entity::new(
+            c4,
+            "verifyToken()",
+            EntityLevel::Component,
+            EntityKind::Concept,
+        ));
+
+        let state = StageViewState::new(ws, PathBuf::from("."), (1280.0, 800.0));
+        let mut rt = rune::Runtime::new(
+            state,
+            render_stage_view,
+            (1280.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.add_font(c4_layout::ROBOTO_REGULAR);
+        rt.add_font(c4_layout::ROBOTO_BOLD);
+        rt.add_font(c4_layout::FIRA_CODE_REGULAR);
+        rt.set_font_families("Roboto", "Fira Code");
+        rt.frame(0.0);
+
+        let verify_clean_settled = |rt: &mut rune::Runtime<StageViewState>, expect_boundary: bool| {
+            rt.invalidate();
+            let animating = rt.frame(1.0 / 60.0);
+            assert!(
+                !animating,
+                "settled terminal altitude track and boundary glow must not trigger idle frames"
+            );
+            let full_viewport_fog = rt.instances().iter().any(|inst| {
+                inst.rect[0].abs() < 1.0
+                    && inst.rect[1].abs() < 1.0
+                    && (inst.rect[2] - 1280.0).abs() < 1.0
+                    && (inst.rect[3] - 800.0).abs() < 1.0
+                    && inst.params[2] >= 8.0
+                    && inst.fill[3] > 0.01
+            });
+            assert!(
+                !full_viewport_fog,
+                "must not paint full-viewport 4-edge inset fog"
+            );
+            let (track_x, _) = rt
+                .find("hud-center-altitude-track")
+                .expect("centered 4-level altitude track");
+            assert!(
+                (track_x - 640.0).abs() < 48.0,
+                "altitude track should remain centered in top bar, got x={track_x}"
+            );
+            for step_idx in 0..4 {
+                assert!(
+                    rt.find(&format!("altitude-step-{step_idx}")).is_some(),
+                    "missing altitude-step-{step_idx}"
+                );
+            }
+            if expect_boundary {
+                assert!(rt.find("scope-boundary-glow").is_some());
+                assert!(rt.find("boundary-legend").is_some());
+            } else {
+                assert!(rt.find("scope-boundary-glow").is_none());
+            }
+        };
+
+        verify_clean_settled(&mut rt, false);
+        for target in [c1, c2, c3] {
+            rt.state
+                .director
+                .handle_command(DirectorCommand::DrillInto(target));
+            for _ in 0..140 {
+                rt.state.director.advance_clock(1.0 / 60.0);
+            }
+            verify_clean_settled(&mut rt, true);
+        }
+
+        let (c1_x, c1_y) = rt
+            .find("altitude-step-0")
+            .expect("clickable C1 Context step in altitude track");
+        rt.pointer_move(c1_x, c1_y);
+        rt.pointer_down(c1_x, c1_y);
+        rt.pointer_up(c1_x, c1_y);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.director.active_scope().is_none(),
+            "clicking C1 Context in top-center altitude track should ascend directly to root"
+        );
+    }
+
+    #[test]
+    fn architecture_code_sidebar_loads_full_file_and_hops_between_caller_and_callee_code() {
+        let mut ws = C4WorkspaceModel::new("CodeCallChain");
+        let verifier = EntityPath::parse("verifier").unwrap();
+        let signer = EntityPath::parse("signer").unwrap();
+        let vault = EntityPath::parse("vault").unwrap();
+
+        let mut e_ver = C4Entity::new(
+            verifier.clone(),
+            "PKCE Verifier",
+            EntityLevel::Root,
+            EntityKind::Component,
+        );
+        e_ver.source = c4_model::SourceLocation::parse("Cargo.toml:1..5");
+        let mut e_sig = C4Entity::new(
+            signer.clone(),
+            "Token Minter",
+            EntityLevel::Root,
+            EntityKind::Component,
+        );
+        e_sig.description = Some("Signs short-lived tokens and rotates refresh families".into());
+        e_sig.source = c4_model::SourceLocation::parse("src/components.rs:195..205");
+        let mut e_vault = C4Entity::new(
+            vault.clone(),
+            "Token Vault",
+            EntityLevel::Root,
+            EntityKind::Database,
+        );
+        e_vault.source = c4_model::SourceLocation::parse("Cargo.toml:2..8");
+
+        ws.upsert_entity(e_ver);
+        ws.upsert_entity(e_sig);
+        ws.upsert_entity(e_vault);
+        ws.add_relationship(CanonicalRelationship {
+            id: "r1".into(),
+            from: verifier.clone(),
+            to: signer.clone(),
+            label: "PKCE verified".into(),
+            protocol: None,
+        });
+        ws.add_relationship(CanonicalRelationship {
+            id: "r2".into(),
+            from: signer.clone(),
+            to: vault.clone(),
+            label: "Issue JWT + RT".into(),
+            protocol: Some("JSON".into()),
+        });
+
+        let state = StageViewState::new(ws, PathBuf::from("."), (1280.0, 800.0));
+        let mut rt = rune::Runtime::new(
+            state,
+            render_stage_view,
+            (1280.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.add_font(c4_layout::ROBOTO_REGULAR);
+        rt.add_font(c4_layout::ROBOTO_BOLD);
+        rt.add_font(c4_layout::FIRA_CODE_REGULAR);
+        rt.set_font_families("Roboto", "Fira Code");
+        rt.frame(0.0);
+
+        rt.state.open_code_for_entity(&signer);
+        rt.invalidate();
+        let animating = rt.frame(1.0 / 60.0);
+        assert!(
+            !animating,
+            "opening full-height code sidebar in terminal mode must settle cleanly"
+        );
+        assert_eq!(rt.state.director.snapshot().selected_node, Some(signer.clone()));
+        let preview = rt.state.code_preview.as_ref().expect("loaded code preview");
+        assert_eq!(preview.window_start_line, 1);
+        assert_eq!(preview.focus_line_number, 200);
+        let (_, focus_line_y) = rt
+            .find("code-line-200")
+            .expect("focused code line must be mounted");
+        assert!(
+            (80.0..790.0).contains(&focus_line_y),
+            "focused code line 200 must auto-scroll into the visible code viewport, got y={focus_line_y}"
+        );
+
+        let arch = rt
+            .state
+            .build_code_architecture_context(&rt.state.director.snapshot());
+        assert_eq!(arch.callers.len(), 1);
+        assert_eq!(arch.callers[0].peer_path, verifier);
+        assert!(arch.callers[0].has_code);
+        assert_eq!(arch.callees.len(), 1);
+        assert_eq!(arch.callees[0].peer_path, vault);
+        assert!(arch.callees[0].has_code);
+
+        let (hop_x, hop_y) = rt
+            .find("code-hop-in-0")
+            .expect("clickable inbound caller hop chip");
+        rt.pointer_move(hop_x, hop_y);
+        rt.pointer_down(hop_x, hop_y);
+        rt.pointer_up(hop_x, hop_y);
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(
+            rt.state.director.snapshot().selected_node,
+            Some(verifier),
+            "clicking inbound caller chip must select caller on C4 canvas"
+        );
+        assert_eq!(
+            rt.state
+                .code_preview
+                .as_ref()
+                .map(|p| p.location.display_compact()),
+            Some("Cargo.toml:1..5".to_string()),
+            "clicking inbound caller chip must jump code sidebar to caller source"
+        );
+    }
+
+    #[test]
+    fn clicking_code_icon_across_two_blocks_replaces_sidebar_instead_of_closing() {
+        let mut ws = C4WorkspaceModel::new("TwoBlockCodeSwitch");
+        let pkce_check = EntityPath::parse("pkce_check").unwrap();
+        let pkce_child = EntityPath::parse("pkce_check.consume_grant").unwrap();
+        let signer = EntityPath::parse("signer").unwrap();
+
+        let mut e_pkce = C4Entity::new(
+            pkce_check.clone(),
+            "PKCE & Grant Verifier",
+            EntityLevel::Root,
+            EntityKind::Component,
+        );
+        e_pkce.source = c4_model::SourceLocation::parse("Cargo.toml:1..6");
+
+        let e_child = C4Entity::new(
+            pkce_child,
+            "consumeSingleUseAuthGrant(code)",
+            EntityLevel::Container,
+            EntityKind::Component,
+        );
+
+        let mut e_signer = C4Entity::new(
+            signer.clone(),
+            "Token & Refresh Minter",
+            EntityLevel::Root,
+            EntityKind::Component,
+        );
+        e_signer.source = c4_model::SourceLocation::parse("src/components.rs:195..205");
+
+        ws.upsert_entity(e_pkce);
+        ws.upsert_entity(e_child);
+        ws.upsert_entity(e_signer);
+
+        let state = StageViewState::new(ws, PathBuf::from("."), (1440.0, 860.0));
+        let mut rt = rune::Runtime::new(
+            state,
+            render_stage_view,
+            (1440.0, 860.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.add_font(c4_layout::ROBOTO_REGULAR);
+        rt.add_font(c4_layout::ROBOTO_BOLD);
+        rt.add_font(c4_layout::FIRA_CODE_REGULAR);
+        rt.set_font_families("Roboto", "Fira Code");
+        rt.frame(0.0);
+
+        let (sig_x, sig_y) = rt
+            .find("code-pill-signer")
+            .expect("leaf block with source must render </> Code pill");
+        assert!(
+            rt.find("code-pill-pkce_check").is_some(),
+            "container block with source must also render </> Code pill alongside Zoom in"
+        );
+
+        rt.pointer_move(sig_x, sig_y);
+        rt.pointer_down(sig_x, sig_y);
+        rt.pointer_up(sig_x, sig_y);
+        rt.frame(1.0 / 60.0);
+        for _ in 0..45 {
+            rt.state.director.advance_clock(1.0 / 60.0);
+            rt.invalidate();
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.state.code_context_entity, Some(signer.clone()));
+        assert_eq!(
+            rt.state
+                .code_preview
+                .as_ref()
+                .map(|p| p.location.display_compact()),
+            Some("src/components.rs:195..205".to_string())
+        );
+
+        let (pkce_x, pkce_y) = rt
+            .find("code-pill-pkce_check")
+            .expect("second block </> Code pill must remain clickable while sidebar is open");
+        rt.pointer_move(pkce_x, pkce_y);
+        rt.pointer_down(pkce_x, pkce_y);
+        rt.pointer_up(pkce_x, pkce_y);
+        rt.frame(1.0 / 60.0);
+
+        assert!(
+            rt.state.code_preview.is_some(),
+            "clicking </> Code icon on second block must replace open code sidebar instead of closing it"
+        );
+        assert_eq!(rt.state.code_context_entity, Some(pkce_check.clone()));
+        assert_eq!(
+            rt.state
+                .code_preview
+                .as_ref()
+                .map(|p| p.location.display_compact()),
+            Some("Cargo.toml:1..6".to_string())
+        );
+
+        rt.state.handle_node_click(signer.clone());
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.code_context_entity,
+            Some(pkce_check),
+            "selecting second block card must not prematurely hijack code_context_entity"
+        );
+
+        let (insp_x, insp_y) = rt
+            .find("inspector-code-btn")
+            .expect("bottom inspector </> View Code button for selected second block");
+        rt.pointer_move(insp_x, insp_y);
+        rt.pointer_down(insp_x, insp_y);
+        rt.pointer_up(insp_x, insp_y);
+        rt.frame(1.0 / 60.0);
+
+        assert!(
+            rt.state.code_preview.is_some(),
+            "clicking bottom inspector </> View Code for a different block must replace sidebar instead of closing"
+        );
+        assert_eq!(rt.state.code_context_entity, Some(signer));
+        assert_eq!(
+            rt.state
+                .code_preview
+                .as_ref()
+                .map(|p| p.location.display_compact()),
+            Some("src/components.rs:195..205".to_string())
+        );
+    }
+
+    #[test]
+    fn zooming_cards_stays_unscaled_and_settles_immediately_without_blur_tail() {
+        let mut ws = C4WorkspaceModel::new("ZoomSharpness");
+        let auth = EntityPath::parse("auth").unwrap();
+        let auth_child = EntityPath::parse("auth.token").unwrap();
+        let leaf = EntityPath::parse("leaf").unwrap();
+
+        let e_auth = C4Entity::new(
+            auth.clone(),
+            "Authorization Server",
+            EntityLevel::Root,
+            EntityKind::SoftwareSystem,
+        );
+        let e_child = C4Entity::new(
+            auth_child,
+            "Token Service",
+            EntityLevel::Container,
+            EntityKind::Service,
+        );
+        let mut e_leaf = C4Entity::new(
+            leaf.clone(),
+            "Token Minter",
+            EntityLevel::Root,
+            EntityKind::Component,
+        );
+        e_leaf.source = c4_model::SourceLocation::parse("Cargo.toml:1..5");
+
+        ws.upsert_entity(e_auth);
+        ws.upsert_entity(e_child);
+        ws.upsert_entity(e_leaf);
+
+        let state = StageViewState::new(ws, PathBuf::from("."), (1440.0, 860.0));
+        let mut rt = rune::Runtime::new(
+            state,
+            render_stage_view,
+            (1440.0, 860.0),
+            rune::Env::new(true, 2.0),
+        );
+        rt.add_font(c4_layout::ROBOTO_REGULAR);
+        rt.add_font(c4_layout::ROBOTO_BOLD);
+        rt.add_font(c4_layout::FIRA_CODE_REGULAR);
+        rt.set_font_families("Roboto", "Fira Code");
+        rt.frame(0.0);
+        let _ = rt.instances();
+
+        let center = Point::new(720.0, 430.0);
+        for factor in [0.88_f32, 0.88, 0.88, 1.18, 1.18, 1.18, 1.18] {
+            rt.state
+                .director
+                .handle_command(DirectorCommand::ZoomImmediateAround {
+                    factor,
+                    cursor_screen: center,
+                });
+            rt.invalidate();
+            let animating = rt.frame(1.0 / 60.0);
+            let _ = rt.instances();
+            assert!(
+                !animating && !rt.animating(),
+                "screen-space card layout must not trigger Rune ScaleMotion::Moving settle delay"
+            );
+            assert!(rt.find("dive-pill-auth").is_some());
+            assert!(rt.find("code-pill-leaf").is_some());
+        }
     }
 }

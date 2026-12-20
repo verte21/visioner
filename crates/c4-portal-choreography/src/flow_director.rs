@@ -4,8 +4,8 @@ use c4_layout::{
     CubicBezierCurve, EmbeddedFontMetrics, Point, Rect, ScopeLayout, layout_scope,
 };
 use c4_model::{
-    AccentTone, C4Entity, C4WorkspaceModel, EntityPath, FlowOperation, InspectGroup,
-    WorkspacePurpose,
+    AccentTone, C4Entity, C4WorkspaceModel, EntityPath, FlowOperation, FlowStep, InspectGroup,
+    SourceLocation, WorkspacePurpose,
 };
 use rune_motion::Spring;
 use serde::{Deserialize, Serialize};
@@ -99,6 +99,8 @@ pub struct StepNarrative {
     pub step_title: String,
     pub explain: Option<String>,
     pub notes: Option<String>,
+    #[serde(default)]
+    pub source: Option<SourceLocation>,
     pub inspect_groups: Vec<InspectGroup>,
 }
 
@@ -363,6 +365,7 @@ pub struct StageDirector {
     spotlighted: BTreeSet<EntityPath>,
     selected_node: Option<EntityPath>,
     hovered_node: Option<EntityPath>,
+    portal_zoom_cooldown_s: f64,
     reduced_motion: bool,
 }
 
@@ -374,7 +377,7 @@ impl StageDirector {
         let layout = layout_scope(&projected, &metrics);
         let mut camera = SpringCamera::new();
         camera.snap_to_bounds_with_insets(layout.world_bounds, viewport, insets);
-        let reduced_motion = std::env::var("REX_STAGE_REDUCED_MOTION")
+        let reduced_motion = std::env::var("VISIONER_REDUCED_MOTION")
             .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on"))
             .unwrap_or(false);
         let mut portal = PortalTransition::new();
@@ -408,6 +411,7 @@ impl StageDirector {
             spotlighted: BTreeSet::new(),
             selected_node: None,
             hovered_node: None,
+            portal_zoom_cooldown_s: 0.0,
             reduced_motion,
         }
     }
@@ -485,6 +489,14 @@ impl StageDirector {
 
     pub fn is_camera_or_portal_active(&self) -> bool {
         self.camera.is_animating() || self.portal.is_active() || self.step_anticipation.is_some()
+    }
+
+    pub fn has_active_motion(&self) -> bool {
+        self.camera.is_animating()
+            || self.portal.is_active()
+            || self.step_anticipation.is_some()
+            || (self.flow_active && !self.scheduled_packets.is_empty())
+            || self.transition_cue.as_ref().is_some_and(|cue| cue.is_active())
     }
 
     fn cancel_anticipation_preserving_pose(&mut self) {
@@ -620,6 +632,41 @@ impl StageDirector {
 
     pub fn is_flow_active(&self) -> bool {
         self.flow_active
+    }
+
+    fn current_scope_ascend_zoom_threshold(&self) -> f32 {
+        let fit = crate::camera::compute_fit_pose(
+            self.current_layout.world_bounds,
+            self.viewport,
+            self.insets,
+        );
+        (fit.zoom * 0.58).clamp(0.30, 0.52)
+    }
+
+    fn should_absorb_zoom_during_active_portal(&self, factor: f32) -> bool {
+        if !self.portal.is_active() {
+            return false;
+        }
+        match self.portal.phase() {
+            PortalTransitionPhase::Ascending => factor <= 1.08 || self.portal.raw_progress() < 0.55,
+            PortalTransitionPhase::Diving => factor >= 0.92 || self.portal.raw_progress() < 0.55,
+            PortalTransitionPhase::Idle => false,
+        }
+    }
+
+    fn resolve_zoom_drill_target(&self, cursor_screen: Point) -> Option<EntityPath> {
+        if let Some(target) = self.hit_test_node(cursor_screen)
+            && self.workspace.has_children(&target)
+        {
+            return Some(target);
+        }
+        if let Some(ref sel) = self.selected_node
+            && self.current_layout.nodes.contains_key(sel)
+            && self.workspace.has_children(sel)
+        {
+            return Some(sel.clone());
+        }
+        None
     }
 
     pub fn hit_test_node(&self, screen_pt: Point) -> Option<EntityPath> {
@@ -822,14 +869,17 @@ impl StageDirector {
             }
             DirectorCommand::DrillInto(target) => {
                 self.cancel_anticipation_preserving_pose();
+                self.flow_playing = false;
                 self.drill_into(target);
             }
             DirectorCommand::AscendTo(scope) => {
                 self.cancel_anticipation_preserving_pose();
+                self.flow_playing = false;
                 self.ascend_to(scope);
             }
             DirectorCommand::AscendOne => {
                 self.cancel_anticipation_preserving_pose();
+                self.flow_playing = false;
                 let parent = self.active_scope.as_ref().and_then(|s| s.parent());
                 if self.active_scope.is_some() {
                     self.ascend_to(parent);
@@ -865,22 +915,31 @@ impl StageDirector {
                 cursor_screen,
             } => {
                 self.cancel_anticipation_preserving_pose();
-                if self.portal.is_active() {
+                if self.should_absorb_zoom_during_active_portal(factor) {
+                    return;
+                }
+                let cancelled_portal = self.portal.is_active();
+                if cancelled_portal {
                     let cur = self.effective_camera_pose();
                     self.camera.set_pose(cur);
                     self.portal.cancel();
                 }
                 self.camera
                     .zoom_around_screen_point(factor, cursor_screen, Spring::new(0.18, 0.0));
-                if factor > 1.0 && self.camera.target_zoom() > 2.35 {
-                    if let Some(target) = self.hit_test_node(cursor_screen) {
-                        if self.workspace.has_children(&target) {
+                if !cancelled_portal && self.portal_zoom_cooldown_s <= 0.0 {
+                    if factor > 1.0 && self.camera.target_zoom() > 2.35 {
+                        if let Some(target) = self.resolve_zoom_drill_target(cursor_screen) {
+                            self.flow_playing = false;
                             self.drill_into(target);
                         }
+                    } else if factor < 1.0
+                        && self.active_scope.is_some()
+                        && self.camera.target_zoom() < self.current_scope_ascend_zoom_threshold()
+                    {
+                        self.flow_playing = false;
+                        let parent = self.active_scope.as_ref().and_then(|s| s.parent());
+                        self.ascend_to(parent);
                     }
-                } else if factor < 1.0 && self.camera.target_zoom() < 0.48 && self.active_scope.is_some() {
-                    let parent = self.active_scope.as_ref().and_then(|s| s.parent());
-                    self.ascend_to(parent);
                 }
             }
             DirectorCommand::ZoomImmediateAround {
@@ -888,22 +947,31 @@ impl StageDirector {
                 cursor_screen,
             } => {
                 self.cancel_anticipation_preserving_pose();
-                if self.portal.is_active() {
+                if self.should_absorb_zoom_during_active_portal(factor) {
+                    return;
+                }
+                let cancelled_portal = self.portal.is_active();
+                if cancelled_portal {
                     let cur = self.effective_camera_pose();
                     self.camera.set_pose(cur);
                     self.portal.cancel();
                 }
                 self.camera
                     .zoom_immediate_around_screen_point(factor, cursor_screen);
-                if factor > 1.0 && self.camera.target_zoom() > 2.35 {
-                    if let Some(target) = self.hit_test_node(cursor_screen) {
-                        if self.workspace.has_children(&target) {
+                if !cancelled_portal && self.portal_zoom_cooldown_s <= 0.0 {
+                    if factor > 1.0 && self.camera.target_zoom() > 2.35 {
+                        if let Some(target) = self.resolve_zoom_drill_target(cursor_screen) {
+                            self.flow_playing = false;
                             self.drill_into(target);
                         }
+                    } else if factor < 1.0
+                        && self.active_scope.is_some()
+                        && self.camera.target_zoom() < self.current_scope_ascend_zoom_threshold()
+                    {
+                        self.flow_playing = false;
+                        let parent = self.active_scope.as_ref().and_then(|s| s.parent());
+                        self.ascend_to(parent);
                     }
-                } else if factor < 1.0 && self.camera.target_zoom() < 0.48 && self.active_scope.is_some() {
-                    let parent = self.active_scope.as_ref().and_then(|s| s.parent());
-                    self.ascend_to(parent);
                 }
             }
             DirectorCommand::PanBy { dx, dy } => {
@@ -950,6 +1018,7 @@ impl StageDirector {
                 self.workspace = new_ws;
                 self.step_anticipation = None;
                 self.portal.cancel();
+                self.portal_zoom_cooldown_s = 0.0;
                 self.hovered_node = None;
                 while let Some(scope) = self.active_scope.clone() {
                     if self.workspace.entity(&scope).is_some() && self.workspace.has_children(&scope)
@@ -993,6 +1062,7 @@ impl StageDirector {
                 self.workspace = new_ws;
                 self.step_anticipation = None;
                 self.portal.cancel();
+                self.portal_zoom_cooldown_s = 0.0;
                 self.transition_cue = None;
                 self.active_scope = None;
                 self.selected_node = None;
@@ -1027,6 +1097,9 @@ impl StageDirector {
         let dt = dt_seconds.clamp(0.0, 0.1);
         self.camera.advance(dt);
         self.portal.advance(dt);
+        if !self.portal.is_active() && self.portal_zoom_cooldown_s > 0.0 {
+            self.portal_zoom_cooldown_s = (self.portal_zoom_cooldown_s - dt).max(0.0);
+        }
         if let Some(ref mut cue) = self.transition_cue {
             cue.elapsed_s += dt;
             if !cue.is_active() {
@@ -1583,6 +1656,7 @@ impl StageDirector {
                         step_title: step.title.clone(),
                         explain: step.explain.clone(),
                         notes: step.notes.clone(),
+                        source: resolve_step_source(&self.workspace, step),
                         inspect_groups: step.inspect_groups.clone(),
                     })
                 })
@@ -1787,6 +1861,7 @@ impl StageDirector {
             new_anchor_world,
             pacing,
         );
+        self.portal_zoom_cooldown_s = if self.reduced_motion { 0.10 } else { 0.22 };
         if pacing == PortalPacing::InteractiveExplore {
             let (lvl, label) = self.scope_level_and_label(Some(&target));
             self.transition_cue = Some(StepTransitionCue {
@@ -1842,6 +1917,7 @@ impl StageDirector {
             new_anchor_world,
             pacing,
         );
+        self.portal_zoom_cooldown_s = if self.reduced_motion { 0.10 } else { 0.22 };
         if pacing == PortalPacing::InteractiveExplore {
             let (lvl, label) = self.scope_level_and_label(target_scope.as_ref());
             let prev_suffix = old_scope
@@ -2451,4 +2527,55 @@ fn compute_impact_flash_envelope(impact_u: f32) -> f32 {
     let attack = (u / 0.045).clamp(0.0, 1.0);
     let decay = (1.0 - u).powf(2.5);
     attack * decay
+}
+
+fn resolve_entity_or_family_source(
+    workspace: &C4WorkspaceModel,
+    path: &EntityPath,
+) -> Option<SourceLocation> {
+    if let Some(src) = workspace.entity(path).and_then(|e| e.source.clone()) {
+        return Some(src);
+    }
+    if let Some(src) = workspace
+        .entities()
+        .filter(|e| e.path.is_descendant_of(path))
+        .find_map(|e| e.source.clone())
+    {
+        return Some(src);
+    }
+    path.ancestors()
+        .into_iter()
+        .rev()
+        .find_map(|anc| workspace.entity(&anc).and_then(|e| e.source.clone()))
+}
+
+fn resolve_step_source(workspace: &C4WorkspaceModel, step: &FlowStep) -> Option<SourceLocation> {
+    if let Some(ref explicit) = step.source {
+        return Some(explicit.clone());
+    }
+    let mut candidates = Vec::new();
+    for op in &step.operations {
+        if let FlowOperation::MutateNode { target, .. } = op {
+            candidates.push(target.clone());
+        }
+    }
+    for op in &step.operations {
+        if let FlowOperation::SendPacket { to, from, .. } = op {
+            candidates.push(to.clone());
+            candidates.push(from.clone());
+        }
+    }
+    for op in &step.operations {
+        if let FlowOperation::DrillInto { target } = op {
+            candidates.push(target.clone());
+        }
+    }
+    for op in &step.operations {
+        if let FlowOperation::Focus { targets } = op {
+            candidates.extend(targets.iter().cloned());
+        }
+    }
+    candidates
+        .into_iter()
+        .find_map(|cand| resolve_entity_or_family_source(workspace, &cand))
 }

@@ -791,6 +791,10 @@ impl Parser {
                     .expect_string("step title")
                     .unwrap_or_else(|| format!("Step {}", steps.len() + 1));
                 let mut step = FlowStep::new(step_title);
+                let step_attrs = self.parse_optional_attributes();
+                if let Some(raw_src) = step_attrs.get("source").or_else(|| step_attrs.get("code")) {
+                    step.source = SourceLocation::parse(raw_src);
+                }
                 if self.expect_lbrace() {
                     self.parse_step_body(&mut step, None);
                     if matches!(self.peek().kind, TokenKind::RBrace) {
@@ -829,6 +833,14 @@ impl Parser {
                 "notes" | "deep_dive" => {
                     if let Some(body) = self.expect_string("step notes") {
                         step.notes = Some(body);
+                    }
+                }
+                "source" | "code" => {
+                    if matches!(self.peek().kind, TokenKind::Colon) {
+                        self.bump();
+                    }
+                    if let Some(raw_src) = self.expect_string("step source") {
+                        step.source = SourceLocation::parse(&raw_src);
                     }
                 }
                 "inspect" => {

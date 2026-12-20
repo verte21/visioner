@@ -1,7 +1,94 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use c4_model::{AccentTone, EntityKind};
+use c4_model::{AccentTone, EntityKind, EntityPath};
 use rune::{Color, TextStyle};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum C4AltitudeLevel {
+    C1Context,
+    C2Containers,
+    C3Components,
+    C4Code,
+}
+
+pub const ALL_ALTITUDE_LEVELS: [C4AltitudeLevel; 4] = [
+    C4AltitudeLevel::C1Context,
+    C4AltitudeLevel::C2Containers,
+    C4AltitudeLevel::C3Components,
+    C4AltitudeLevel::C4Code,
+];
+
+impl C4AltitudeLevel {
+    pub fn from_scope_depth(depth: usize) -> Self {
+        match depth {
+            0 => Self::C1Context,
+            1 => Self::C2Containers,
+            2 => Self::C3Components,
+            _ => Self::C4Code,
+        }
+    }
+
+    pub fn from_active_scope(scope: Option<&EntityPath>) -> Self {
+        match scope {
+            None => Self::C1Context,
+            Some(path) => Self::from_scope_depth(path.depth()),
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::C1Context => 0,
+            Self::C2Containers => 1,
+            Self::C3Components => 2,
+            Self::C4Code => 3,
+        }
+    }
+
+    pub fn accent_tone(self) -> AccentTone {
+        match self {
+            Self::C1Context => AccentTone::Blue,
+            Self::C2Containers => AccentTone::Cyan,
+            Self::C3Components => AccentTone::Violet,
+            Self::C4Code => AccentTone::Emerald,
+        }
+    }
+
+    pub fn short_tag(self) -> &'static str {
+        match self {
+            Self::C1Context => "C1",
+            Self::C2Containers => "C2",
+            Self::C3Components => "C3",
+            Self::C4Code => "C4",
+        }
+    }
+
+    pub fn stage_noun(self) -> &'static str {
+        match self {
+            Self::C1Context => "Context",
+            Self::C2Containers => "Containers",
+            Self::C3Components => "Components",
+            Self::C4Code => "Code",
+        }
+    }
+
+    pub fn full_label(self) -> &'static str {
+        match self {
+            Self::C1Context => "C1 Context",
+            Self::C2Containers => "C2 Containers",
+            Self::C3Components => "C3 Components",
+            Self::C4Code => "C4 Code",
+        }
+    }
+
+    pub fn boundary_badge_label(self) -> &'static str {
+        match self {
+            Self::C1Context => "C1 CONTEXT",
+            Self::C2Containers => "C2 CONTAINERS",
+            Self::C3Components => "C3 COMPONENTS",
+            Self::C4Code => "C4 CODE",
+        }
+    }
+}
 
 pub const RADIUS_ISLAND: f32 = 13.0;
 pub const RADIUS_CARD: f32 = 12.0;

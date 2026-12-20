@@ -59,6 +59,7 @@ workspace "OAuth 2.0 / 2.1 — Authorization Code + PKCE" [mode: learn] {
   flow oauth2_authorization "1. Auth Code + PKCE (C1 -> C4 Walkthrough)" {
     step "1. Request Delegated Access (+ PKCE Hash)" {
       explain "OAuth 2.1 grants scoped API access without ever giving Client App your password. Client App keeps a secret random code_verifier in memory and redirects your browser to Authorization Server with only its SHA-256 hash (code_challenge)."
+      source "examples/sample_src/oauth2_pkce.js:7..21"
       notes "## Why Send Only the Hash?\n- The browser address bar, proxy logs, and custom URI schemes are observable by other local apps.\n- Sending code_challenge = BASE64URL(SHA-256(code_verifier)) commits the Client to a secret without exposing it.\n- The state parameter binds the redirect to the user's browser session to stop Login CSRF attacks."
       inspect "Front-Channel Redirect" {
         code_verifier: "dBjftJeZ4CVP... (stays secret in Client)"
@@ -89,6 +90,7 @@ workspace "OAuth 2.0 / 2.1 — Authorization Code + PKCE" [mode: learn] {
 
     step "3. Back-Channel Exchange Inside Auth Server (C1 -> C2)" {
       explain "Over a direct TLS POST /token (never exposed in the browser URL), Client App sends auth_code + raw code_verifier. POST /token atomically consumes the Redis grant before minting tokens."
+      source "examples/sample_src/oauth2_pkce.js:29..33"
       notes "## Atomic Consumption Prevents Race Conditions\n- Using separate GET then DEL in Redis opens a race window where two parallel requests can redeem the same code.\n- GETDEL makes consumption atomic in one round-trip.\n- If a second exchange attempt arrives for an already-consumed code, OAuth 2.1 recommends revoking any tokens previously issued from that code."
       inspect "Back-Channel Token Exchange" {
         endpoint: "POST /token (application/x-www-form-urlencoded)"
@@ -104,6 +106,7 @@ workspace "OAuth 2.0 / 2.1 — Authorization Code + PKCE" [mode: learn] {
 
     step "4. Dive Into C4 Node.js Code: PKCE Verifier (C2 -> C4)" {
       explain "Drilling into PKCE & Grant Verifier reaches C4 Code: three minimal Node.js functions in oauth2_pkce.js that burn the code, hash the verifier with SHA-256, and compare digests in constant time. Click </> Code (or press c) on any card."
+      source "examples/sample_src/oauth2_pkce.js:35..41"
       notes "## C4 Implementation Checklist\n- Generate code_verifier with at least 32 cryptographically random bytes (43–128 URL-safe chars).\n- Reject plain code_challenge_method in OAuth 2.1; enforce S256 only.\n- Verify exact string equality on redirect_uri and client_id alongside timing-safe PKCE verification."
       inspect "Node.js C4 Code (oauth2_pkce.js)" {
         file: "examples/sample_src/oauth2_pkce.js"
@@ -134,6 +137,7 @@ workspace "OAuth 2.0 / 2.1 — Authorization Code + PKCE" [mode: learn] {
 
     step "6. Silent Refresh When Short-Lived JWT Expires (C1)" {
       explain "Access tokens expire in 15 minutes to limit blast radius. Client App trades refresh_token v1 on the back-channel for a fresh access_token + rotated refresh_token v2 without re-prompting the user."
+      source "examples/sample_src/oauth2_pkce.js:43..51"
       inspect "Refresh Token Rotation" {
         old_jwt: "EXPIRED (15m elapsed)"
         refresh_token: "rt_v1_77b9 -> REVOKED, rotated to rt_v2_c410"
@@ -179,6 +183,7 @@ workspace "OAuth 2.0 / 2.1 — Authorization Code + PKCE" [mode: learn] {
 
     step "3. Inside C4 Code: timingSafeEqual Rejects Forged Verifier" {
       explain "At the C4 Code level, computeS256Challenge(forged) produces a completely different digest; verifyPkceTimingSafe() rejects it in constant time and the single-use code is already burned."
+      source "examples/sample_src/oauth2_pkce.js:23..27"
       inspect "PKCE Code Proof" {
         forged_hash: "7xKp91mN... != E9Melhoa..."
         timing_safe_eq: "false -> throw invalid_grant"
@@ -209,6 +214,7 @@ workspace "OAuth 2.0 / 2.1 — Authorization Code + PKCE" [mode: learn] {
 
     step "2. Attacker Replays Already-Consumed rt_v1" {
       explain "If an attacker stole rt_v1 earlier and replays it after Client App rotated to rt_v2, rotateRefreshTokenFamily() immediately detects consumedAt != null."
+      source "examples/sample_src/oauth2_pkce.js:43..51"
       inspect "Reuse Detection Triggered" {
         presented_token: "rt_v1 (already consumed!)"
         action: "tokenVault.revokeEntireFamily('fam_409')"

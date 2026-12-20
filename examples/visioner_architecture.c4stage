@@ -8,10 +8,10 @@ workspace "Visioner — GPU C4, Deep Learning & Code-Spec Engine (C1-C4)" [mode:
   system engine "Visioner GPU Engine" {
     description "Native Rust C4 compiler, Sugiyama layout engine, portal choreographer, and GPU Kitty presenter"
 
-    container cli "CLI & Live Companion" "Parses CLI flags, manages Rex splits, IPC socket, and 30 FPS terminal loop" [kind: service, tech: "crates/rex-stage-cli", accent: cyan] {
-      component bridge "Rex Split Bridge" "Opens or reuses stage-dock panes via rex CLI without duplicates" [tech: "rex_bridge.rs", source: "crates/rex-stage-cli/src/rex_bridge.rs:18..75", accent: cyan]
-      component ipc "Unix IPC & Live Status" "Receives drill/flow commands and publishes live status.json for agents" [tech: "ipc.rs", source: "crates/rex-stage-cli/src/ipc.rs:10..55", accent: indigo]
-      component term_loop "Terminal Event Loop" "Coalesces mouse/key bursts, paces 30 FPS motion, drops to 0% CPU idle" [tech: "terminal_ui.rs", source: "crates/rex-stage-cli/src/terminal_ui.rs:47..115", accent: emerald]
+    container cli "CLI & Live Companion" "Parses CLI flags, manages Rex splits, IPC socket, and 30 FPS terminal loop" [kind: service, tech: "crates/visioner-cli", accent: cyan] {
+      component bridge "Rex Split Bridge" "Opens or reuses visioner-dock panes via rex CLI without duplicates" [tech: "rex_bridge.rs", source: "crates/visioner-cli/src/rex_bridge.rs:18..75", accent: cyan]
+      component ipc "Unix IPC & Live Status" "Receives drill/flow commands and publishes live status.json for agents" [tech: "ipc.rs", source: "crates/visioner-cli/src/ipc.rs:10..55", accent: indigo]
+      component term_loop "Terminal Event Loop" "Coalesces mouse/key bursts, paces 30 FPS motion, drops to 0% CPU idle" [tech: "terminal_ui.rs", source: "crates/visioner-cli/src/terminal_ui.rs:47..115", accent: emerald]
     }
 
     container compiler "C4 DSL & Sugiyama Layout" "Compiles forgiving .c4stage text, rolls up C1-C3 scopes, and routes Bezier edges" [kind: service, tech: "c4-dsl + c4-model + c4-layout", accent: blue] {
@@ -80,11 +80,11 @@ workspace "Visioner — GPU C4, Deep Learning & Code-Spec Engine (C1-C4)" [mode:
     }
 
     step "3. Engineer Explores C1-C4 & Agent Reads Live Status" {
-      explain "The engineer clicks Zoom in ⤵ to dive C1->C2->C3, opens </> Code drawers, or steps through animations—while the agent can query rex-stage status --json to see the exact focus."
+      explain "The engineer clicks Zoom in ⤵ to dive C1->C2->C3, opens </> Code drawers, or steps through animations—while the agent can query visioner status --json to see the exact focus."
       inspect "Bidirectional Sync" {
         user_action: "Click Zoom in ⤵ or Next ▶"
-        agent_read: "rex-stage status --json"
-        agent_drive: "rex-stage drill / flow step"
+        agent_read: "visioner status --json"
+        agent_drive: "visioner drill / flow step"
       }
       level root
       focus engineer, engine, agent

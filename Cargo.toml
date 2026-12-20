@@ -8,7 +8,7 @@ members = [
     "crates/c4-portal-choreography",
     "crates/c4-rune-view",
     "crates/kitty-shm-presenter",
-    "crates/rex-stage-cli",
+    "crates/visioner-cli",
 ]
 
 [workspace.package]

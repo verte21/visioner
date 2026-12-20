@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::entity::{AccentTone, EntityPath};
+use crate::entity::{AccentTone, EntityPath, SourceLocation};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InspectGroup {
@@ -42,6 +42,8 @@ pub struct FlowStep {
     pub explain: Option<String>,
     #[serde(default)]
     pub notes: Option<String>,
+    #[serde(default)]
+    pub source: Option<SourceLocation>,
     pub inspect_groups: Vec<InspectGroup>,
     pub operations: Vec<FlowOperation>,
 }
@@ -52,6 +54,7 @@ impl FlowStep {
             title: title.into(),
             explain: None,
             notes: None,
+            source: None,
             inspect_groups: Vec::new(),
             operations: Vec::new(),
         }

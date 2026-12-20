@@ -9,9 +9,9 @@ use crate::components::{
 };
 use crate::notes_drawer::has_explicit_active_notes;
 use crate::theme::{
-    RADIUS_BADGE, RADIUS_CONTROL, RADIUS_ISLAND, RADIUS_SUBPANEL, accent_badge_text_color,
-    accent_color, blend_color, code_mono_font, entity_accent, entity_badge_ink, palette, ui_font,
-    ui_tabular_font, with_alpha,
+    ALL_ALTITUDE_LEVELS, C4AltitudeLevel, RADIUS_BADGE, RADIUS_CONTROL, RADIUS_ISLAND,
+    RADIUS_SUBPANEL, accent_badge_text_color, accent_color, blend_color, code_mono_font,
+    entity_accent, entity_badge_ink, palette, ui_font, ui_tabular_font, with_alpha,
 };
 
 pub const TOP_BAR_HEIGHT: f32 = 44.0;
@@ -85,13 +85,163 @@ pub fn compute_bottom_dock_height(state: &StageViewState, snapshot: &RenderScene
     }
 }
 
+fn render_center_altitude_track(snapshot: &RenderSceneSnapshot, vw: f32) -> El {
+    let pal = palette();
+    let active_altitude = C4AltitudeLevel::from_active_scope(snapshot.active_scope.as_ref());
+    let active_accent = accent_color(active_altitude.accent_tone());
+    let show_all_steps = vw >= 740.0;
+    let full_step_nouns = vw >= 1020.0;
+    let arrival_glow = snapshot.scope_arrival_glow.clamp(0.0, 1.0);
+
+    let mut track = frosted_island_row("hud-center-altitude-track", &pal)
+        .h(38.0)
+        .px(6.0)
+        .items_center()
+        .gap(3.5)
+        .border(
+            1.0,
+            with_alpha(active_accent, (0.30 + 0.25 * arrival_glow).min(0.85)),
+        );
+
+    let mut rendered_any = false;
+    for lvl in ALL_ALTITUDE_LEVELS {
+        if !show_all_steps && lvl != active_altitude {
+            continue;
+        }
+        if rendered_any {
+            track = track.child(
+                text("·")
+                    .font(ui_font(11.0, 500.0))
+                    .color(with_alpha(pal.text_muted, 0.45)),
+            );
+        }
+        rendered_any = true;
+
+        let lvl_tone = lvl.accent_tone();
+        let lvl_accent = accent_color(lvl_tone);
+        let step_key = format!("altitude-step-{}", lvl.index());
+        let label = if lvl == active_altitude || full_step_nouns {
+            lvl.full_label()
+        } else {
+            lvl.short_tag()
+        };
+
+        if lvl == active_altitude {
+            track = track.child(
+                tactile_accent_button(step_key, &pal, lvl_accent, true)
+                    .min_h(26.0)
+                    .px(9.5)
+                    .py(3.0)
+                    .shadow(
+                        0.0,
+                        12.0 + 6.0 * arrival_glow,
+                        with_alpha(lvl_accent, (0.28 + 0.26 * arrival_glow).min(0.68)),
+                    )
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(5.5)
+                            .child(
+                                el().size(6.0, 6.0)
+                                    .radius(3.0)
+                                    .fill(lvl_accent)
+                                    .shadow(0.0, 6.0, lvl_accent),
+                            )
+                            .child(
+                                text(label)
+                                    .font(ui_font(11.2, 640.0))
+                                    .color(pal.text_primary),
+                            ),
+                    ),
+            );
+        } else if lvl.index() < active_altitude.index() {
+            let target_scope = snapshot
+                .breadcrumbs
+                .get(lvl.index())
+                .and_then(|b| b.scope.clone());
+            track = track.child(
+                tactile_neutral_button(step_key, &pal)
+                    .min_h(26.0)
+                    .px(7.5)
+                    .py(3.0)
+                    .on_press(move |s: &mut StageViewState| {
+                        s.ascend_to_cleanly(target_scope.clone());
+                    })
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(4.5)
+                            .child(
+                                el().size(5.0, 5.0)
+                                    .radius(2.5)
+                                    .fill(with_alpha(lvl_accent, 0.82)),
+                            )
+                            .child(
+                                text(label)
+                                    .font(ui_font(10.8, 520.0))
+                                    .color(pal.text_secondary),
+                            ),
+                    ),
+            );
+        } else {
+            track = track.child(
+                row()
+                    .key(step_key)
+                    .inert()
+                    .min_h(26.0)
+                    .px(7.0)
+                    .py(3.0)
+                    .items_center()
+                    .gap(4.5)
+                    .child(
+                        el().size(4.5, 4.5)
+                            .radius(2.5)
+                            .fill(with_alpha(lvl_accent, 0.30)),
+                    )
+                    .child(
+                        text(label)
+                            .font(ui_font(10.8, 470.0))
+                            .color(with_alpha(pal.text_muted, 0.65)),
+                    ),
+            );
+        }
+    }
+
+    track
+}
+
 pub fn render_top_bar(state: &StageViewState, snapshot: &RenderSceneSnapshot, vw: f32) -> El {
     let pal = palette();
     let compact = vw < 860.0;
     let stress_extra = if state.stress_mode_active { 58.0 } else { 0.0 };
     let base_right_reserved = if compact { 210.0 } else { 286.0 };
     let right_reserved = base_right_reserved + stress_extra;
-    let left_max_w = (vw - right_reserved - 32.0).max(160.0);
+    let center_reserved = if vw >= 1020.0 {
+        430.0
+    } else if vw >= 740.0 {
+        236.0
+    } else {
+        132.0
+    };
+    let half_side_budget = ((vw - center_reserved - 48.0) * 0.5).max(140.0);
+    let left_max_w = (vw - right_reserved - center_reserved - 44.0)
+        .min(half_side_budget)
+        .max(140.0);
+    let title_max_w = if snapshot.active_scope.is_some() {
+        if vw < 960.0 {
+            96.0
+        } else if vw < 1280.0 {
+            128.0
+        } else {
+            160.0
+        }
+    } else if vw < 860.0 {
+        125.0
+    } else if vw < 1140.0 {
+        185.0
+    } else {
+        245.0
+    };
 
     let purpose = snapshot.workspace_purpose;
     let purpose_accent = accent_color(purpose.accent());
@@ -123,7 +273,7 @@ pub fn render_top_bar(state: &StageViewState, snapshot: &RenderSceneSnapshot, vw
                 .on_press(|s: &mut StageViewState| s.toggle_catalog_drawer())
                 .child(
                     text(format!("{} ▾", snapshot.workspace_title))
-                        .max_w(if compact { 145.0 } else { 255.0 })
+                        .max_w(title_max_w)
                         .truncate()
                         .font(ui_font(12.2, 610.0))
                         .color(pal.text_primary),
@@ -142,8 +292,7 @@ pub fn render_top_bar(state: &StageViewState, snapshot: &RenderSceneSnapshot, vw
             .px(8.0)
             .py(3.0)
             .on_press(|s: &mut StageViewState| {
-                s.director.handle_command(DirectorCommand::AscendOne);
-                s.code_preview = None;
+                s.ascend_one_cleanly();
             })
             .child(
                 text("↑ Up")
@@ -153,76 +302,65 @@ pub fn render_top_bar(state: &StageViewState, snapshot: &RenderSceneSnapshot, vw
         );
     }
 
-    let mut crumbs_row = row().items_center().gap(4.0);
-    for (idx, crumb) in snapshot.breadcrumbs.iter().enumerate() {
-        if idx > 0 {
+    if snapshot.breadcrumbs.len() > 1 {
+        let mut crumbs_row = row().items_center().gap(4.0);
+        for (idx, crumb) in snapshot.breadcrumbs.iter().enumerate().skip(1) {
+            if idx > 1 {
+                crumbs_row = crumbs_row.child(
+                    text("›")
+                        .font(ui_font(11.5, 500.0))
+                        .color(pal.text_muted),
+                );
+            }
+            let target_scope = crumb.scope.clone();
+            let is_last = idx + 1 == snapshot.breadcrumbs.len();
+            let crumb_altitude = C4AltitudeLevel::from_scope_depth(idx);
+            let crumb_accent = accent_color(crumb_altitude.accent_tone());
+            let mut pill = if is_last {
+                tactile_accent_button(format!("crumb-{idx}"), &pal, crumb_accent, true)
+            } else {
+                tactile_neutral_button(format!("crumb-{idx}"), &pal)
+            };
+            if is_last && snapshot.scope_arrival_glow > 0.02 {
+                let glow = snapshot.scope_arrival_glow.clamp(0.0, 1.0);
+                pill = pill
+                    .border(
+                        1.5,
+                        with_alpha(crumb_accent, (0.55 + 0.45 * glow).min(1.0)),
+                    )
+                    .shadow(0.0, 12.0, with_alpha(crumb_accent, 0.34 * glow));
+            }
             crumbs_row = crumbs_row.child(
-                text("›")
-                    .font(ui_font(11.5, 500.0))
-                    .color(pal.text_muted),
+                pill.min_h(26.0)
+                    .px(7.5)
+                    .py(3.0)
+                    .on_press(move |s: &mut StageViewState| {
+                        s.ascend_to_cleanly(target_scope.clone());
+                    })
+                    .child(
+                        text(crumb.label.clone())
+                            .max_w(if compact { 96.0 } else { 150.0 })
+                            .truncate()
+                            .font(ui_font(11.0, if is_last { 580.0 } else { 470.0 }))
+                            .color(if is_last {
+                                pal.text_primary
+                            } else {
+                                pal.text_secondary
+                            }),
+                    ),
             );
         }
-        let target_scope = crumb.scope.clone();
-        let is_last = idx + 1 == snapshot.breadcrumbs.len();
-        let level_prefix = match idx {
-            0 => "C1 ",
-            1 => "C2 ",
-            2 => "C3 ",
-            3 => "C4 ",
-            _ => "",
-        };
-        let label_str = format!("{level_prefix}{}", crumb.label);
-        let mut pill = if is_last {
-            tactile_accent_button(
-                format!("crumb-{idx}"),
-                &pal,
-                accent_color(AccentTone::Blue),
-                true,
-            )
-        } else {
-            tactile_neutral_button(format!("crumb-{idx}"), &pal)
-        };
-        if is_last && snapshot.scope_arrival_glow > 0.02 {
-            let glow = snapshot.scope_arrival_glow.clamp(0.0, 1.0);
-            pill = pill
-                .border(
-                    1.5,
-                    with_alpha(pal.edge_highlight, (0.55 + 0.45 * glow).min(1.0)),
-                )
-                .shadow(0.0, 12.0, with_alpha(pal.edge_highlight, 0.35 * glow));
-        }
-        crumbs_row = crumbs_row.child(
-            pill.min_h(26.0)
-                .px(7.5)
-                .py(3.0)
-                .on_press(move |s: &mut StageViewState| {
-                    s.director
-                        .handle_command(DirectorCommand::AscendTo(target_scope.clone()));
-                    s.code_preview = None;
-                })
-                .child(
-                    text(label_str)
-                        .max_w(if compact { 110.0 } else { 170.0 })
-                        .truncate()
-                        .font(ui_font(11.0, if is_last { 580.0 } else { 470.0 }))
-                        .color(if is_last {
-                            pal.text_primary
-                        } else {
-                            pal.text_secondary
-                        }),
-                ),
-        );
+        let crumbs_viewport = row()
+            .key("topbar-crumbs-scroll")
+            .items_center()
+            .shrink()
+            .min_w(0.0)
+            .scroll_x()
+            .scroll_x_wheel(true)
+            .scroll_edge_fade(10.0)
+            .child(crumbs_row);
+        left_island = left_island.child(crumbs_viewport);
     }
-    let crumbs_viewport = row()
-        .key("topbar-crumbs-scroll")
-        .items_center()
-        .shrink()
-        .min_w(0.0)
-        .scroll_x()
-        .scroll_x_wheel(true)
-        .scroll_edge_fade(10.0)
-        .child(crumbs_row);
-    left_island = left_island.child(crumbs_viewport);
 
     let zoom_pct = (snapshot.camera_zoom * 100.0).round() as i32;
     let notes_emphasized = state.show_notes_drawer
@@ -253,11 +391,7 @@ pub fn render_top_bar(state: &StageViewState, snapshot: &RenderSceneSnapshot, vw
                 .px(0.0)
                 .py(0.0)
                 .on_press(|s: &mut StageViewState| {
-                    let center = c4_layout::Point::new(s.viewport.0 * 0.5, s.viewport.1 * 0.5);
-                    s.director.handle_command(DirectorCommand::ZoomAround {
-                        factor: 0.82,
-                        cursor_screen: center,
-                    });
+                    s.zoom_step_around_center(0.82);
                 })
                 .child(
                     text("−")
@@ -287,11 +421,7 @@ pub fn render_top_bar(state: &StageViewState, snapshot: &RenderSceneSnapshot, vw
                 .px(0.0)
                 .py(0.0)
                 .on_press(|s: &mut StageViewState| {
-                    let center = c4_layout::Point::new(s.viewport.0 * 0.5, s.viewport.1 * 0.5);
-                    s.director.handle_command(DirectorCommand::ZoomAround {
-                        factor: 1.22,
-                        cursor_screen: center,
-                    });
+                    s.zoom_step_around_center(1.22);
                 })
                 .child(
                     text("+")
@@ -365,16 +495,32 @@ pub fn render_top_bar(state: &StageViewState, snapshot: &RenderSceneSnapshot, vw
         );
     }
 
+    let center_track = render_center_altitude_track(snapshot, vw);
     row()
         .key("hud-topbar")
         .w(vw)
         .px(12.0)
         .pt(10.0)
         .items_center()
-        .justify_between()
-        .gap(10.0)
-        .child(left_island)
-        .child(right_island)
+        .gap(8.0)
+        .child(
+            row()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .items_center()
+                .child(left_island),
+        )
+        .child(center_track)
+        .child(
+            row()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .items_center()
+                .justify_end()
+                .child(right_island),
+        )
 }
 
 pub fn render_bottom_dock(
@@ -393,7 +539,7 @@ pub fn render_bottom_dock(
         if let Some(scrubber) = render_flow_scrubber(state, snapshot, dock_width) {
             stack = stack.child(scrubber);
         }
-    } else if let Some(inspector) = render_selected_entity_strip(snapshot, dock_width) {
+    } else if let Some(inspector) = render_selected_entity_strip(state, snapshot, dock_width) {
         stack = stack.child(inspector);
     }
 
@@ -524,7 +670,11 @@ pub fn render_explore_launcher_pill(
     island
 }
 
-fn render_selected_entity_strip(snapshot: &RenderSceneSnapshot, dock_width: f32) -> Option<El> {
+fn render_selected_entity_strip(
+    state: &StageViewState,
+    snapshot: &RenderSceneSnapshot,
+    dock_width: f32,
+) -> Option<El> {
     let pal = palette();
     let selected_path = snapshot.selected_node.as_ref()?;
     let node = snapshot
@@ -612,6 +762,8 @@ fn render_selected_entity_strip(snapshot: &RenderSceneSnapshot, dock_width: f32)
                 .py(3.5)
                 .on_press(move |s: &mut StageViewState| {
                     s.code_preview = None;
+                    s.code_context_entity = None;
+                    s.sync_layout_insets();
                     s.director
                         .handle_command(DirectorCommand::DrillInto(target.clone()));
                 })
@@ -624,7 +776,11 @@ fn render_selected_entity_strip(snapshot: &RenderSceneSnapshot, dock_width: f32)
     }
     if node.entity.source.is_some() {
         let target = node.entity.path.clone();
-        let code_btn_label = if node.child_count > 0 {
+        let code_is_open = state.code_preview.is_some()
+            && state.code_context_entity.as_ref() == Some(&node.entity.path);
+        let code_btn_label = if code_is_open {
+            "</> Hide Code (c)"
+        } else if node.child_count > 0 {
             "</> View Code (c)"
         } else {
             "</> View Code (Enter / c)"
@@ -634,18 +790,28 @@ fn render_selected_entity_strip(snapshot: &RenderSceneSnapshot, dock_width: f32)
                 "inspector-code-btn",
                 &pal,
                 accent_color(AccentTone::Emerald),
-                false,
+                code_is_open,
             )
             .min_h(27.0)
             .px(9.5)
             .py(3.5)
             .on_press(move |s: &mut StageViewState| {
-                s.open_code_for_entity(&target);
+                if s.code_preview.is_some() && s.code_context_entity.as_ref() == Some(&target) {
+                    s.code_preview = None;
+                    s.code_context_entity = None;
+                    s.sync_layout_insets();
+                } else {
+                    s.open_code_for_entity(&target);
+                }
             })
             .child(
                 text(code_btn_label)
                     .font(ui_font(11.0, 550.0))
-                    .color(accent_badge_text_color(AccentTone::Emerald)),
+                    .color(if code_is_open {
+                        pal.text_primary
+                    } else {
+                        accent_badge_text_color(AccentTone::Emerald)
+                    }),
             ),
         );
     }
@@ -724,6 +890,27 @@ fn render_selected_entity_strip(snapshot: &RenderSceneSnapshot, dock_width: f32)
                 text("Deep Dive (e)")
                     .font(ui_font(10.8, 560.0))
                     .color(accent_badge_text_color(AccentTone::Violet)),
+            ),
+        );
+    }
+    if snapshot.active_scope.is_some() {
+        actions = actions.child(
+            tactile_accent_button(
+                "inspector-ascend-btn",
+                &pal,
+                accent_color(AccentTone::Blue),
+                false,
+            )
+            .min_h(27.0)
+            .px(9.0)
+            .py(3.5)
+            .on_press(|s: &mut StageViewState| {
+                s.ascend_one_cleanly();
+            })
+            .child(
+                text("Zoom out ⤴")
+                    .font(ui_font(10.8, 560.0))
+                    .color(accent_badge_text_color(AccentTone::Blue)),
             ),
         );
     }
@@ -850,8 +1037,31 @@ fn render_flow_story_strip(snapshot: &RenderSceneSnapshot, dock_width: f32) -> O
             .font(ui_tabular_font(11.4, 630.0))
             .color(accent_badge_text_color(AccentTone::Cyan)),
         );
+    let mut header_actions = row().items_center().gap(6.0);
+    let mut has_header_action = false;
+    if let Some(ref src) = narrative.source {
+        has_header_action = true;
+        header_actions = header_actions.child(
+            tactile_accent_button(
+                "story-code-sync-btn",
+                &pal,
+                accent_color(AccentTone::Emerald),
+                false,
+            )
+            .min_h(24.0)
+            .px(8.0)
+            .py(2.5)
+            .on_press(|s: &mut StageViewState| s.open_live_step_code())
+            .child(
+                text(format!("</> {} (c)", src.short_file_display()))
+                    .font(code_mono_font(10.2, 580.0))
+                    .color(accent_badge_text_color(AccentTone::Emerald)),
+            ),
+        );
+    }
     if narrative.notes.is_some() || snapshot.workspace_purpose == WorkspacePurpose::Learn {
-        story_header = story_header.child(
+        has_header_action = true;
+        header_actions = header_actions.child(
             tactile_accent_button(
                 "story-deep-dive-btn",
                 &pal,
@@ -868,6 +1078,9 @@ fn render_flow_story_strip(snapshot: &RenderSceneSnapshot, dock_width: f32) -> O
                     .color(accent_badge_text_color(AccentTone::Violet)),
             ),
         );
+    }
+    if has_header_action {
+        story_header = story_header.child(header_actions);
     }
 
     let mut story_col = col()

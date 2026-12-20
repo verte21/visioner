@@ -235,6 +235,14 @@ impl SourceLocation {
             None => format!("{}:{}", self.path, self.start_line),
         }
     }
+
+    pub fn short_file_display(&self) -> String {
+        let base = self.path.rsplit(['/', '\\']).next().unwrap_or(&self.path);
+        match self.end_line {
+            Some(end) => format!("{base}:{}..{}", self.start_line, end),
+            None => format!("{base}:{}", self.start_line),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

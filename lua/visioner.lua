@@ -35,7 +35,7 @@ local function file_exists(path)
 end
 
 local function resolve_visioner_binary()
-  local explicit = os.getenv("VISIONER_BIN") or os.getenv("REX_STAGE_BIN")
+  local explicit = os.getenv("VISIONER_BIN")
   if file_exists(explicit) then
     return explicit
   end
@@ -47,13 +47,11 @@ local function resolve_visioner_binary()
     if home ~= "" then
       table.insert(candidates, home .. "\\.cargo\\bin\\visioner.exe")
       table.insert(candidates, home .. "\\.local\\bin\\visioner.exe")
-      table.insert(candidates, home .. "\\.cargo\\bin\\rex-stage.exe")
     end
   else
     if home ~= "" then
       table.insert(candidates, home .. "/.local/bin/visioner")
       table.insert(candidates, home .. "/.cargo/bin/visioner")
-      table.insert(candidates, home .. "/.local/bin/rex-stage")
     end
     table.insert(candidates, "/opt/homebrew/bin/visioner")
     table.insert(candidates, "/usr/local/bin/visioner")

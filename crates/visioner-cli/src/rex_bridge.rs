@@ -123,7 +123,7 @@ pub fn active_window_has_stage_block(session_id: &str) -> bool {
                 let lbl = blk.get("label").and_then(|l| l.as_str());
                 if matches!(
                     lbl,
-                    Some("visioner-dock" | "visioner-float" | "stage-dock" | "stage-float")
+                    Some("visioner-dock" | "visioner-float")
                 ) {
                     if ipc_alive {
                         found_live = true;
@@ -224,7 +224,7 @@ pub fn open_rex_split(
     Ok(())
 }
 
-pub fn close_rex_stage_pane(session_id: &str, mode: &str, source_block: Option<&str>) {
+pub fn close_rex_visioner_pane(session_id: &str, mode: &str, source_block: Option<&str>) {
     let rex = resolve_rex_binary();
     if let Some(src) = source_block.filter(|s| !s.is_empty()) {
         let focus_payload = serde_json::json!({

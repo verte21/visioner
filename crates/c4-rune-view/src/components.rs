@@ -1,11 +1,23 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use c4_model::EntityKind;
 use rune::{
-    BackdropBlur, Color, Curve, Easing, El, LineCap, Path, Shape, Spring, canvas, row,
+    Anim, BackdropBlur, Color, Curve, Easing, El, LineCap, Path, Shape, Spring, canvas, row,
 };
 
 use crate::theme::{
     RADIUS_CONTROL, RADIUS_ISLAND, StagePalette, blend_color, with_alpha,
 };
+
+static SMOOTH_INTERACTION_MOTION: AtomicBool = AtomicBool::new(false);
+
+pub fn set_smooth_interaction_motion(enabled: bool) {
+    SMOOTH_INTERACTION_MOTION.store(enabled, Ordering::Relaxed);
+}
+
+pub fn uses_smooth_interaction_motion() -> bool {
+    SMOOTH_INTERACTION_MOTION.load(Ordering::Relaxed)
+}
 
 pub fn frosted_glass_surface(base: El, pal: &StagePalette, radius: f32) -> El {
     base.radius(radius)
@@ -28,7 +40,7 @@ pub fn frosted_island_row(key: impl rune::IntoMemoKey, pal: &StagePalette) -> El
 }
 
 pub fn tactile_neutral_button(key: impl rune::IntoMemoKey, pal: &StagePalette) -> El {
-    row()
+    let base = row()
         .key(key)
         .min_h(28.0)
         .px(8.5)
@@ -42,16 +54,21 @@ pub fn tactile_neutral_button(key: impl rune::IntoMemoKey, pal: &StagePalette) -
         .border(1.0, with_alpha(pal.hairline_subtle, 0.72))
         .hover_fill(pal.control_hover_fill)
         .hover_border(pal.hairline_hover)
-        .press_fill(pal.control_press_fill)
-        .press_scale(0.97)
-        .hover_motion(
-            Curve::tween(0.11, Easing::EASE_OUT),
-            Curve::tween(0.14, Easing::EASE_OUT),
-        )
-        .press_motion(
-            Curve::tween(0.09, Easing::EASE_OUT),
-            Spring::new(0.18, 0.0),
-        )
+        .press_fill(pal.control_press_fill);
+    if uses_smooth_interaction_motion() {
+        base.press_scale(0.97)
+            .hover_motion(
+                Curve::tween(0.11, Easing::EASE_OUT),
+                Curve::tween(0.14, Easing::EASE_OUT),
+            )
+            .press_motion(
+                Curve::tween(0.09, Easing::EASE_OUT),
+                Spring::new(0.18, 0.0),
+            )
+    } else {
+        base.hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .press_motion(Anim::INSTANT, Anim::INSTANT)
+    }
 }
 
 pub fn tactile_accent_button(
@@ -64,7 +81,7 @@ pub fn tactile_accent_button(
     let hover_alpha = if emphasized { 0.35 } else { 0.25 };
     let press_alpha = if emphasized { 0.44 } else { 0.32 };
     let border_alpha = if emphasized { 0.58 } else { 0.36 };
-    row()
+    let base = row()
         .key(key)
         .min_h(28.0)
         .px(9.5)
@@ -79,21 +96,30 @@ pub fn tactile_accent_button(
         .border(1.0, with_alpha(accent, border_alpha))
         .hover_fill(blend_color(pal.surface_elevated, accent, hover_alpha, 0.98))
         .hover_border(with_alpha(accent, (border_alpha + 0.24).min(0.95)))
-        .press_fill(blend_color(pal.surface_elevated, accent, press_alpha, 1.0))
-        .press_scale(0.97)
-        .hover_motion(
-            Curve::tween(0.11, Easing::EASE_OUT),
-            Curve::tween(0.14, Easing::EASE_OUT),
-        )
-        .press_motion(
-            Curve::tween(0.09, Easing::EASE_OUT),
-            Spring::new(0.18, 0.0),
-        )
+        .press_fill(blend_color(pal.surface_elevated, accent, press_alpha, 1.0));
+    if uses_smooth_interaction_motion() {
+        base.press_scale(0.97)
+            .hover_motion(
+                Curve::tween(0.11, Easing::EASE_OUT),
+                Curve::tween(0.14, Easing::EASE_OUT),
+            )
+            .press_motion(
+                Curve::tween(0.09, Easing::EASE_OUT),
+                Spring::new(0.18, 0.0),
+            )
+    } else {
+        base.hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .press_motion(Anim::INSTANT, Anim::INSTANT)
+    }
 }
 
 pub fn render_entity_kind_glyph(kind: EntityKind, ink: Color) -> El {
+    render_entity_kind_glyph_sized(kind, ink, 13.0)
+}
+
+pub fn render_entity_kind_glyph_sized(kind: EntityKind, ink: Color, sz: f32) -> El {
     let shape = build_kind_glyph_shape(kind, ink);
-    canvas(shape).size(13.0, 13.0)
+    canvas(shape).size(sz, sz)
 }
 
 fn build_kind_glyph_shape(kind: EntityKind, ink: Color) -> Shape {

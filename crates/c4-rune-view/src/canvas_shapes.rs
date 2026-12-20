@@ -3,7 +3,10 @@ use c4_model::AccentTone;
 use c4_portal_choreography::RenderSceneSnapshot;
 use rune::{Color, LineCap, Path, Shape};
 
-use crate::theme::{RADIUS_CARD, accent_color, blend_color, entity_accent, palette, with_alpha};
+use crate::theme::{
+    C4AltitudeLevel, RADIUS_CARD, accent_color, active_theme, blend_color, entity_accent, palette,
+    with_alpha,
+};
 
 pub fn build_scene_canvas_shape(snapshot: &RenderSceneSnapshot, viewport: (f32, f32)) -> Shape {
     let pal = palette();
@@ -79,13 +82,20 @@ pub fn build_scene_canvas_shape(snapshot: &RenderSceneSnapshot, viewport: (f32, 
         let bw = boundary.world_rect.width * zoom;
         let bh = boundary.world_rect.height * zoom;
         let radius = 18.0 * zoom.clamp(0.55, 1.35);
+        let vis = boundary.border_alpha.clamp(0.0, 1.0);
+        let altitude_color = accent_color(
+            C4AltitudeLevel::from_active_scope(snapshot.active_scope.as_ref()).accent_tone(),
+        );
+        let stage_lift_alpha = if active_theme().is_light() {
+            0.56 * vis
+        } else {
+            0.36 * vis
+        };
 
         let rect_path = rounded_rect_path(bx, by, bw, bh, radius);
-        shape = shape.fill_path(
-            &rect_path,
-            with_alpha(pal.border_strong, boundary.fill_alpha.clamp(0.0, 0.22) * 0.45),
-        );
-        if boundary.border_alpha > 0.02 {
+        if vis > 0.02 {
+            shape = shape.fill_path(&rect_path, with_alpha(pal.surface_elevated, stage_lift_alpha));
+            shape = shape.fill_path(&rect_path, with_alpha(altitude_color, 0.065 * vis));
             shape = draw_dashed_rounded_border(
                 shape,
                 bx,
@@ -94,9 +104,9 @@ pub fn build_scene_canvas_shape(snapshot: &RenderSceneSnapshot, viewport: (f32, 
                 bh,
                 radius,
                 9.0,
-                6.5,
-                1.35,
-                with_alpha(pal.border_strong, 0.62 * boundary.border_alpha),
+                6.0,
+                1.6,
+                with_alpha(altitude_color, 0.76 * vis),
             );
         }
     }
