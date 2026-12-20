@@ -132,11 +132,6 @@ pub fn resolve_bounded_source_path(workspace_root: &Path, raw_path: &str) -> Res
     Err(format!("source file '{}' not found inside workspace", trimmed))
 }
 
-pub fn resolve_source_path(workspace_root: &Path, raw_path: &str) -> PathBuf {
-    resolve_bounded_source_path(workspace_root, raw_path)
-        .unwrap_or_else(|_| workspace_root.join(raw_path))
-}
-
 pub fn load_code_preview(workspace_root: &Path, location: &SourceLocation) -> LoadedCodePreview {
     let full_path = match resolve_bounded_source_path(workspace_root, &location.path) {
         Ok(p) => p,
