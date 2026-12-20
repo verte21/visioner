@@ -88,10 +88,17 @@ Visioner renders the exact same `anomalyco/rune` scene through two thin native o
 
 ## Quick Start
 
-### Build & Install (macOS Apple Silicon / Linux / Windows)
+### Install Prebuilt Binary (macOS Apple Silicon)
 
 ```sh
-git clone --recurse-submodules git@github.com:verte21/visioner.git
+curl -fsSL https://github.com/verte21/visioner/releases/latest/download/visioner-aarch64-apple-darwin.tar.gz \
+  | tar -xz -C /tmp && /tmp/visioner install && rm -f /tmp/visioner
+```
+
+### Build from Source (macOS / Linux / Windows)
+
+```sh
+git clone --recurse-submodules https://github.com/verte21/visioner.git
 cd visioner
 cargo build --release --bin visioner
 ./target/release/visioner install
